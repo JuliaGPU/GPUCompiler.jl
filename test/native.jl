@@ -426,11 +426,12 @@ end
         @test_throws "using Cthulhu" GPUCompiler.code_typed(job; interactive=true)
 
         calls = []
-        GPUCompiler.descender[] = (sig; kwargs...) -> push!(calls, (sig, NamedTuple(kwargs)))
+        GPUCompiler.descender[] = (mi; kwargs...) -> push!(calls, (mi, NamedTuple(kwargs)))
         GPUCompiler.code_typed(job; interactive=true, optimize=false)
         GPUCompiler.code_warntype(job; interactive=true)
         @test length(calls) == 2
-        @test all(((sig, _),) -> sig == Tuple{typeof(mod.kernel), Int}, calls)
+        # ... with the method instance that is compiled, not its signature to look up again
+        @test all(((mi, _),) -> mi === job.source, calls)
         @test all(((_, kw),) -> kw.interp isa GPUCompiler.GPUInterpreter, calls)
         @test calls[1][2].warntype == false && calls[1][2].optimize == false
         @test calls[2][2].warntype == true
@@ -3492,6 +3493,42 @@ end
     @test interpreter_type(mod.method_table) ==
           interpreter_type((mod.method_table, mod.other_method_table)) ==
           interpreter_type((mod.method_table, mod.other_method_table, mod.method_table))
+end
+
+@testset "kernel overrides" begin
+    mod = @eval module $(gensym())
+        Base.Experimental.@MethodTable(method_table)
+
+        kernel() = 0
+        Base.Experimental.@overlay method_table kernel() = 1
+    end
+
+    # reflection shows the method instance that is compiled
+    job, _ = Native.create_job(mod.kernel, (); mod.method_table)
+    mi = generic_methodinstance(typeof(mod.kernel), Tuple{};
+                                method_table_view=GPUCompiler.method_table_view(job))
+    @test mi.def.external_mt === mod.method_table
+    job = CompilerJob(job; source=mi)
+    lowered = only(GPUCompiler.code_lowered(job))
+    @test lowered.code[end] == Core.ReturnNode(1)
+    src, rt = only(GPUCompiler.code_typed(job))
+    @test src.code[end] == Core.ReturnNode(1)
+    @test rt === Int
+    @test occursin("return 1", sprint(GPUCompiler.code_warntype, job))
+
+    # ... also when its code is generated
+    mod = @eval module $(gensym())
+        Base.Experimental.@MethodTable(method_table)
+
+        kernel(x) = 0
+        Base.Experimental.@overlay method_table @generated kernel(x) = :(x + 1)
+    end
+    job, _ = Native.create_job(mod.kernel, (Int,); mod.method_table)
+    mi = generic_methodinstance(typeof(mod.kernel), Tuple{Int};
+                                method_table_view=GPUCompiler.method_table_view(job))
+    job = CompilerJob(job; source=mi)
+    lowered = only(GPUCompiler.code_lowered(job))
+    @test any(stmt -> Meta.isexpr(stmt, :call) && 1 in stmt.args, lowered.code)
 end
 
 @testset "runtime functions from overlay methods" begin
