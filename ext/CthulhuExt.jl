@@ -25,9 +25,9 @@ function CC.InferenceState(result::CC.InferenceResult, cache_mode::GPUCompiler.C
     return sv
 end
 
-descend(@nospecialize(sig); warntype::Bool, kwargs...) =
-    warntype ? Cthulhu.descend_code_warntype(sig; kwargs...) :
-               Cthulhu.descend_code_typed(sig; kwargs...)
+descend(mi::Core.MethodInstance; warntype::Bool, kwargs...) =
+    warntype ? Cthulhu.descend_code_warntype(mi; kwargs...) :
+               Cthulhu.descend_code_typed(mi; kwargs...)
 
 function __init__()
     GPUCompiler.descender[] = descend
