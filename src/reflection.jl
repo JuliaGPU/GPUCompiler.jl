@@ -185,38 +185,33 @@ include("reflection_compat.jl")
 # and initialize a large package in the middle of a debugging session.
 const descender = Ref{Union{Nothing,Function}}(nothing)
 
-function descend(@nospecialize(sig); kwargs...)
+function descend(mi::MethodInstance; kwargs...)
     f = descender[]
     f === nothing && error("""Interactive code reflection requires Cthulhu.jl.
                               Run `using Cthulhu` first; if it is not installed, install it with `import Pkg; Pkg.add("Cthulhu")`.""")
-    Base.invokelatest(f, sig; kwargs...)
+    Base.invokelatest(f, mi; kwargs...)
 end
 
 function code_lowered(@nospecialize(job::CompilerJob); kwargs...)
-    sig = job.source.specTypes  # XXX: can we just use the method instance?
-    code_lowered_by_type(sig; job.world, kwargs...)
+    code_lowered_by_mi(job.source; job.world, kwargs...)
 end
 
 function code_typed(@nospecialize(job::CompilerJob); interactive::Bool=false, kwargs...)
-    sig = job.source.specTypes  # XXX: can we just use the method instance?
+    interp = get_interpreter(job)
     if interactive
-        interp = get_interpreter(job)
-        descend(sig; warntype=false, interp, kwargs...)
+        descend(job.source; warntype=false, interp, kwargs...)
     else
-        interp = get_interpreter(job)
-        Base.code_typed_by_type(sig; interp, kwargs...)
+        code_typed_by_mi(job.source; interp, kwargs...)
     end
 end
 
 function code_warntype(io::IO, @nospecialize(job::CompilerJob); interactive::Bool=false, kwargs...)
-    sig = job.source.specTypes  # XXX: can we just use the method instance?
+    interp = get_interpreter(job)
     if interactive
         @assert io == stdout
-        interp = get_interpreter(job)
-        descend(sig; warntype=true, interp, kwargs...)
+        descend(job.source; warntype=true, interp, kwargs...)
     else
-        interp = get_interpreter(job)
-        code_warntype_by_type(io, sig; interp, kwargs...)
+        code_warntype_by_mi(io, job.source; interp, kwargs...)
     end
 end
 code_warntype(@nospecialize(job::CompilerJob); kwargs...) = code_warntype(stdout, job; kwargs...)
