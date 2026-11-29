@@ -45,6 +45,11 @@ Base.@kwdef struct PTXCompilerTarget <: AbstractCompilerTarget
 
     fastmath::Bool = Base.JLOptions().fast_math == 1
 
+    # may the back-end contract any multiply-add pair into a fused multiply-add, as nvcc
+    # does? if not, only operations the IR marks contractable (`muladd`, `@fastmath`) are
+    # fused, as on the CPU, so results can match the CPU's bit for bit.
+    fma_contraction::Bool = true
+
     # can system-scope atomics be used? the ISA supports them from sm_60 on (which
     # `validate_ir` checks separately), but some platforms reject them, e.g. Pascal GPUs
     # under Windows, or Tegra GPUs before sm_72.
@@ -68,6 +73,7 @@ function Base.hash(target::PTXCompilerTarget, h::UInt)
     h = hash(target.blocks_per_sm, h)
     h = hash(target.maxregs, h)
     h = hash(target.fastmath, h)
+    h = hash(target.fma_contraction, h)
     h = hash(target.system_atomics, h)
 
     h
@@ -164,6 +170,7 @@ function Base.show(io::IO, @nospecialize(job::CompilerJob{PTXCompilerTarget}))
     job.config.target.blocks_per_sm !== nothing && print(io, ", blocks_per_sm=$(job.config.target.blocks_per_sm)")
     job.config.target.maxregs !== nothing && print(io, ", maxregs=$(job.config.target.maxregs)")
     job.config.target.fastmath && print(io, ", fast math enabled")
+    job.config.target.fma_contraction || print(io, ", FMA contraction disabled")
 end
 
 const ptx_intrinsics = ("vprintf", "__assertfail", "malloc", "free")
@@ -377,13 +384,13 @@ end
     # the back-end derives the triple and datalayout from these options; unlike `llc`,
     # it rejects unknown processors and PTX versions instead of silently falling back.
     # FMA contraction is requested as `-nvptx-fma-level=1` was: match nvcc by leaving
-    # eligible multiply-add pairs contractible for ptxas.
+    # eligible multiply-add pairs contractible for ptxas, unless the target disables it.
     cpu = cpu_name(target)
     ptx = GC.@preserve cpu begin
         options = Ref(NVPTXCompileOptions(Base.unsafe_convert(Cstring, cpu),
                                           target.ptx.major, target.ptx.minor,
                                           Int === Int64, #=opt_level=# 2,
-                                          #=fma_contraction=# true, #=verbose=# true))
+                                          target.fma_contraction, #=verbose=# true))
         external_compile(backend, bitcode(mod), options,
                          "Failed to compile to PTX with the NVPTX back-end")
     end
@@ -423,6 +430,7 @@ function nvvm_options(@nospecialize(job::CompilerJob{PTXCompilerTarget}))
     if target.fastmath
         append!(options, ["-ftz=1", "-prec-div=0", "-prec-sqrt=0"])
     end
+    target.fma_contraction || push!(options, "-fma=0")
 
     # the debug info itself comes from the module's metadata (see `llvm_debug_info`), so
     # these flags only mirror what `nvcc -lineinfo` and `nvcc -G` pass to libNVVM's `cicc`.
