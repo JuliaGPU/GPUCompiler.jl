@@ -3072,6 +3072,31 @@ end
     @test any(GPUCompiler.is_runtime_call, err.errors)
 end
 
+@testset "backtraces through several call sites" begin
+    mod = @eval module $(gensym())
+        @noinline helper(x) = Base.inferencebarrier(sin)(x)::Float64
+        function kernel(p, x)
+            unsafe_store!(p, helper(x))
+            unsafe_store!(p, helper(x + 1))
+            return
+        end
+    end
+    line = first(methods(mod.kernel)).line
+
+    err = try
+        Native.code_execution(mod.kernel, Tuple{Ptr{Float64},Float64})
+        nothing
+    catch err
+        err
+    end
+    @test err isa InvalidIRError
+    _, bt, _ = only(filter(error -> error[1] == GPUCompiler.DYNAMIC_CALL, err.errors))
+    i = findfirst(frame -> frame.func === Symbol("multiple call sites"), bt)
+    @test i !== nothing
+    @test [(frame.func, frame.line) for frame in bt[i+1:end]] ==
+          [(:kernel, line + 1), (:kernel, line + 2)]
+end
+
 @testset "explanations in Julia code" begin
     mod = @eval module $(gensym())
         f(x) = x + 1

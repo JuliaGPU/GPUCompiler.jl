@@ -195,7 +195,7 @@ function is_runtime_call((kind, bt, meta)::IRError)
 end
 
 # The frames of the call in the outermost function that an error originates from, or `nothing`
-# if the backtrace does not reach that function.
+# if the backtrace passes through a function with several call sites.
 function error_origin(bt::StackTraces.StackTrace)
     isempty(bt) && return nothing
     any(frame -> frame.func === Symbol("multiple call sites"), bt) && return nothing
@@ -317,12 +317,13 @@ function check_ir!(job, errors::Vector{IRError}, f::LLVM.Function, relocs::Reloc
         end
         if (isa(inst, LLVM.LoadInst) || isa(inst, LLVM.StoreInst)) && is_binding_access(inst)
             binding = accessed_binding(inst, relocs, dl)
+            bt = backtrace(inst; call_site_frames=true)
             if binding === nothing
                 @safe_debug "Decoding the binding of a global access failed" inst bb=inst.parent
-                push!(errors, (NONCONST_GLOBAL, backtrace(inst), nothing))
+                push!(errors, (NONCONST_GLOBAL, bt, nothing))
             else
                 gr = binding.globalref
-                push!(errors, (global_access_error(job, gr), backtrace(inst), gr))
+                push!(errors, (global_access_error(job, gr), bt, gr))
             end
         end
         if explain !== nothing
@@ -356,7 +357,8 @@ function check_constants!(@nospecialize(job::CompilerJob), errors::Vector{IRErro
         gv === nothing && continue
         inst = constant_use(job, gv)
         inst === nothing && continue
-        push!(errors, (UNSUPPORTED_CONSTANT, backtrace(inst), typeof(value)))
+        bt = backtrace(inst; call_site_frames=true)
+        push!(errors, (UNSUPPORTED_CONSTANT, bt, typeof(value)))
     end
     return errors
 end
@@ -396,7 +398,7 @@ end
 const libjulia = Ref{Ptr{Cvoid}}(C_NULL)
 
 function check_ir!(job, errors::Vector{IRError}, inst::LLVM.LoadInst)
-    bt = backtrace(inst)
+    bt = backtrace(inst; call_site_frames=true)
     src = inst.operands[1]
     if src isa ConstantExpr
         if src.opcode == LLVM.Opcode.BitCast
@@ -505,7 +507,7 @@ function is_unknown_intrinsic_error(call::LLVM.CallInst)
 end
 
 function check_ir!(job, errors::Vector{IRError}, inst::LLVM.CallInst, relocs::Relocations)
-    bt = backtrace(inst)
+    bt = backtrace(inst; call_site_frames=true)
     dest = inst.called_operand
     if isa(dest, LLVM.Function)
         fn = dest.name
@@ -813,7 +815,7 @@ function check_ir_values(mod::LLVM.Module, predicate, msg="value")
     errors = IRError[]
     for fun in mod.functions, bb in fun.blocks, inst in bb.instructions
         if predicate(inst) || any(predicate, inst.operands)
-            bt = backtrace(inst)
+            bt = backtrace(inst; call_site_frames=true)
             # snapshot to a string: the error may outlive the module, and showing a
             # disposed LLVM value segfaults
             push!(errors, (msg, bt, string(inst)))

@@ -567,7 +567,8 @@ function validate_ir(job::CompilerJob{PTXCompilerTarget}, mod::LLVM.Module)
         else
             nothing
         end
-        reason === nothing || push!(errors, (reason, backtrace(inst), string(inst)))
+        reason === nothing ||
+            push!(errors, (reason, backtrace(inst; call_site_frames=true), string(inst)))
     end
     return errors
 end

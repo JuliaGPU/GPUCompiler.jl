@@ -28,7 +28,10 @@ end
     ExceptionSite(name, reason, frames)
 
 A throw site in device code, as reported to the host: the exception's `name`, the `reason`
-(possibly empty), and at debug level 2 the `frames` of the backtrace, innermost first.
+(possibly empty), and at debug level 2 the `frames` of the backtrace, innermost first. Where
+the backtrace reaches a function that is called from several places, it continues with a
+frame named "multiple call sites" and then the outermost frame of each of those calls,
+without duplicates.
 
 Compiling a job that [`uses_exception_sites`](@ref) returns these as
 `meta.exception_sites`, indexed by the id that device code passes to the `exception_site`
@@ -245,8 +248,9 @@ function finalize_exception_sites!(@nospecialize(job::CompilerJob), mod::LLVM.Mo
 
             # identical sites that LLVM merged anyway share this call and its location
             frames = if job.config.debug_level >= 2
+                bt = backtrace(call; call_site_frames=true)
                 ExceptionFrame[ExceptionFrame(String(frame.func), String(frame.file),
-                                              frame.line) for frame in backtrace(call)]
+                                              frame.line) for frame in bt]
             else
                 ExceptionFrame[]
             end

@@ -433,7 +433,8 @@ function validate_ir(job::CompilerJob{MetalCompilerTarget}, mod::LLVM.Module)
         else
             nothing
         end
-        reason === nothing || push!(errors, (reason, backtrace(inst), string(inst)))
+        reason === nothing ||
+            push!(errors, (reason, backtrace(inst; call_site_frames=true), string(inst)))
     end
 
     errors
@@ -1501,7 +1502,8 @@ function lower_atomics!(@nospecialize(job::CompilerJob{MetalCompilerTarget}),
         if action === :select
             select_atomic!(job, mod, inst)
         elseif action isa String
-            push!(unsupported, (action, backtrace(inst), string(inst)))
+            bt = backtrace(inst; call_site_frames=true)
+            push!(unsupported, (action, bt, string(inst)))
         else
             error("Atomic operation was not legalized ($action): $inst")
         end

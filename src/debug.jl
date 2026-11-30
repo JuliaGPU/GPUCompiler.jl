@@ -4,8 +4,12 @@
 #
 # this works by looking up the debug information of the instruction, and inspecting the call
 # sites of the containing function. if there's only one, repeat the process from that call.
-# finally, the debug information is converted to a Julia stack trace.
-function backtrace(inst::LLVM.Instruction, bt = StackTraces.StackFrame[])
+# if there are several, it ends with a "multiple call sites" frame and, with
+# `call_site_frames`, the outermost frame of each call. those are off by default, as code
+# that turns every frame into instructions would repeat them in each inlined copy. finally,
+# the debug information is converted to a Julia stack trace.
+function backtrace(inst::LLVM.Instruction, bt = StackTraces.StackFrame[];
+                   call_site_frames::Bool=false)
     done = Set{LLVM.Instruction}()
     while true
         if in(inst, done)
@@ -16,17 +20,8 @@ function backtrace(inst::LLVM.Instruction, bt = StackTraces.StackFrame[])
         # look up the debug information from the current instruction
         loc = inst.debug_location
         while loc !== nothing
-            scope = loc.scope
-            if scope !== nothing
-                name = replace(something(scope.name, ""), r";$"=>"")
-                isempty(name) && (name = "unknown")
-                file = scope.file
-                path = file === nothing ? "unknown" :
-                       joinpath(file.directory::Union{Nothing,String},
-                                file.filename::Union{Nothing,String})
-                line = loc.line
-                push!(bt, StackTraces.StackFrame(name, path, line))
-            end
+            frame = stack_frame(loc)
+            frame === nothing || push!(bt, frame)
             loc = loc.inlined_at
         end
 
@@ -48,6 +43,23 @@ function backtrace(inst::LLVM.Instruction, bt = StackTraces.StackFrame[])
             if length(call_sites) > 1
                 frame = StackTraces.StackFrame("multiple call sites", "unknown", 0)
                 push!(bt, frame)
+
+                if call_site_frames
+                    frames = StackTraces.StackFrame[]
+                    for call in call_sites
+                        loc = call.user.debug_location
+                        while loc.inlined_at !== nothing
+                            loc = loc.inlined_at
+                        end
+                        frame = stack_frame(loc)
+                        frame === nothing || push!(frames, frame)
+                    end
+                    # calls from inlined code can share the frame of the function they were
+                    # inlined into
+                    unique!(frames)
+                    sort!(frames; by=frame -> (frame.file, frame.line, frame.func))
+                    append!(bt, frames)
+                end
             elseif length(call_sites) == 1
                 inst = first(call_sites).user::LLVM.CallInst
                 continue
@@ -57,4 +69,16 @@ function backtrace(inst::LLVM.Instruction, bt = StackTraces.StackFrame[])
     end
 
     return bt
+end
+
+function stack_frame(loc)
+    scope = loc.scope
+    scope === nothing && return nothing
+    name = replace(something(scope.name, ""), r";$"=>"")
+    isempty(name) && (name = "unknown")
+    file = scope.file
+    path = file === nothing ? "unknown" :
+           joinpath(file.directory::Union{Nothing,String},
+                    file.filename::Union{Nothing,String})
+    return StackTraces.StackFrame(name, path, loc.line)
 end

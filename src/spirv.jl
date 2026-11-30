@@ -211,7 +211,8 @@ function validate_ir(job::CompilerJob{SPIRVCompilerTarget}, mod::LLVM.Module)
         else
             nothing
         end
-        reason === nothing || push!(errors, (reason, backtrace(inst), string(inst)))
+        reason === nothing ||
+            push!(errors, (reason, backtrace(inst; call_site_frames=true), string(inst)))
     end
 
     return errors
@@ -906,7 +907,8 @@ function lower_atomics!(@nospecialize(job::CompilerJob{SPIRVCompilerTarget}),
             select_atomic!(mod, inst)
             changed = true
         elseif action isa String
-            push!(unsupported, (action, backtrace(inst), string(inst)))
+            bt = backtrace(inst; call_site_frames=true)
+            push!(unsupported, (action, bt, string(inst)))
         else
             error("Atomic operation was not legalized ($action): $inst")
         end
@@ -1182,7 +1184,8 @@ function widen_bfloat16!(@nospecialize(job::CompilerJob{SPIRVCompilerTarget}),
         if action isa Symbol
             push!(worklist, (inst, action))
         elseif action isa String
-            push!(unsupported, (action, backtrace(inst), string(inst)))
+            bt = backtrace(inst; call_site_frames=true)
+            push!(unsupported, (action, bt, string(inst)))
         end
     end
     # `validate_ir` rejects these too, but optimization after it can introduce them, and

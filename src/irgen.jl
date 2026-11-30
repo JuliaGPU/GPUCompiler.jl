@@ -217,7 +217,8 @@ function lower_throw!(@nospecialize(job::CompilerJob), mod::LLVM.Module)
         for use in collect(f.uses)
             call = use.user::LLVM.CallInst
             if is_unknown_intrinsic_error(call)
-                push!(errors, (UNKNOWN_INTRINSIC, backtrace(call), nothing))
+                bt = backtrace(call; call_site_frames=true)
+                push!(errors, (UNKNOWN_INTRINSIC, bt, nothing))
             end
 
             # replace the throw with a PTX-compatible exception
