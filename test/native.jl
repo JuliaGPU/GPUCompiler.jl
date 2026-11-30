@@ -3130,6 +3130,42 @@ end
     end
 end
 
+@testset "calls with no matching method" begin
+    mod = @eval module $(gensym())
+        f(x::Float64) = x + 1
+        # a helper, so that the error originates from the same call as the allocation that
+        # boxes `x`
+        function g(r, x)
+            # a builtin call that first stores its arguments to the frame that the call to
+            # `f` uses
+            defined = Core.isdefined(unsafe_pointer_to_objref(r), :x)
+            f(x, defined)
+        end
+        function kernel(p, r, x)
+            unsafe_store!(p, g(r, x))
+            return
+        end
+    end
+
+    err = try
+        Native.code_execution(mod.kernel, Tuple{Ptr{Float64},Ptr{Cvoid},Float64};
+                              jlruntime=false)
+        nothing
+    catch err
+        err
+    end
+    @test err isa InvalidIRError
+    # from Julia 1.12, these calls throw through `Core.throw_methoderror` instead of being
+    # dispatched at run time
+    kind = VERSION >= v"1.12-" ? GPUCompiler.NO_METHOD : GPUCompiler.DYNAMIC_CALL
+    error = only(filter(error -> error[1] == kind, err.errors))
+    @test error[3] === mod.f
+    code, precision = err.explanations[error]
+    @test precision in (:exact, :likely)
+    @test code == "f(::Float64, ::Bool)"
+    @test occursin("$kind (call to f)", sprint(showerror, err))
+end
+
 @testset "specialized vararg invoke" begin
     mod = @eval module $(gensym())
         @noinline child(x, xs...) = x + sum(xs)
