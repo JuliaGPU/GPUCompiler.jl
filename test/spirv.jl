@@ -541,6 +541,48 @@ end
     end
 end
 
+@testset "merge instructions" begin
+    # MachineCSE used to hoist the `or` between the OpLoopMerge and its branch
+    # (llvm/llvm-project#245799, JuliaGPU/GPUArrays.jl#871)
+    mod = @eval module $(gensym())
+        kernel() = return
+    end
+    job, _ = SPIRV.create_job(mod.kernel, Tuple{}; backend, kernel=true)
+    asm = Context(; opaque_pointers=true) do ctx
+        mod = parse(LLVM.Module, """
+            define spir_kernel void @kernel(i1 %c, ptr addrspace(1) %out) {
+            entry:
+              br label %header
+            exit:
+              %r = or i64 %i, 1
+              store i64 %r, ptr addrspace(1) %out
+              ret void
+            header:
+              %i = phi i64 [ %i.next, %latch ], [ 0, %entry ]
+              br i1 %c, label %latch, label %exit
+            latch:
+              %i.next = or i64 %i, 1
+              br label %header, !llvm.loop !0
+            }
+            !0 = distinct !{!0, !1}
+            !1 = !{!"llvm.loop.unroll.disable"}""")
+        mod.triple = GPUCompiler.llvm_triple(job.config.target)
+        # (before Julia 1.12, `mcgen` releases the type-inference lock its caller holds)
+        locked = VERSION < v"1.12.0-DEV.769"
+        locked && ccall(:jl_typeinf_lock_begin, Cvoid, ())
+        try
+            GPUCompiler.mcgen(job, mod)
+        finally
+            locked && ccall(:jl_typeinf_lock_end, Cvoid, ())
+        end
+    end
+    # (validated by `mcgen`; the Khronos translator emits no merge here)
+    @test occursin("OpBranchConditional", asm)
+    if backend === :llvm
+        @test occursin(r"OpLoopMerge [^\n]*\n\s*OpBranchConditional", asm)
+    end
+end
+
 @testset "SPIR-V tools" begin
     mod = @eval module $(gensym())
         kernel() = return
