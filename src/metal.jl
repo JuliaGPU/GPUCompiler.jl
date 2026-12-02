@@ -389,7 +389,8 @@ function optimize_module!(@nospecialize(job::CompilerJob{MetalCompilerTarget}),
     return
 end
 
-function validate_ir(job::CompilerJob{MetalCompilerTarget}, mod::LLVM.Module)
+function validate_ir(job::CompilerJob{MetalCompilerTarget}, mod::LLVM.Module,
+                     callers=IRCallers())
     errors = IRError[]
 
     # Metal does not support double precision, except for logging
@@ -414,10 +415,11 @@ function validate_ir(job::CompilerJob{MetalCompilerTarget}, mod::LLVM.Module)
 
         return true
     end
-    append!(errors, check_ir_values(mod, is_illegal_double, "use of double value"))
+    append!(errors,
+            check_ir_values(mod, is_illegal_double, "use of double value"; callers))
 
     # Metal never supports 128-bit integers
-    append!(errors, check_ir_values(mod, LLVM.IntType(128)))
+    append!(errors, check_ir_values(mod, LLVM.IntType(128); callers))
 
     # atomics that `lower_atomics!` cannot lower
     for f in mod.functions, bb in f.blocks, inst in bb.instructions
@@ -433,7 +435,9 @@ function validate_ir(job::CompilerJob{MetalCompilerTarget}, mod::LLVM.Module)
         else
             nothing
         end
-        reason === nothing || push!(errors, (reason, backtrace(inst), string(inst)))
+        reason === nothing && continue
+        push!(errors, (reason, backtrace(inst), string(inst)))
+        record_callers!(callers, errors[end], inst)
     end
 
     errors

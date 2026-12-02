@@ -193,19 +193,20 @@ has_i128(@nospecialize(typ::LLVMType)) =
     (typ isa Union{LLVM.VectorType,LLVM.ArrayType} && has_i128(typ.element_type)) ||
     (typ isa LLVM.StructType && any(has_i128, LLVM.elements(typ)))
 
-function validate_ir(job::CompilerJob{SPIRVCompilerTarget}, mod::LLVM.Module)
+function validate_ir(job::CompilerJob{SPIRVCompilerTarget}, mod::LLVM.Module,
+                     callers=IRCallers())
     errors = IRError[]
 
     # support for half and double depends on the target
     if !job.config.target.supports_fp16
-        append!(errors, check_ir_values(mod, LLVM.HalfType()))
+        append!(errors, check_ir_values(mod, LLVM.HalfType(); callers))
     end
     if !job.config.target.supports_fp64
-        append!(errors, check_ir_values(mod, LLVM.DoubleType()))
+        append!(errors, check_ir_values(mod, LLVM.DoubleType(); callers))
     end
     bfloat16 = job.config.target.supports_bfloat16
     if !bfloat16
-        append!(errors, check_ir_values(mod, LLVM.BFloatType()))
+        append!(errors, check_ir_values(mod, LLVM.BFloatType(); callers))
     end
 
     # SPIR-V has no 128-bit integers without an arbitrary-precision integer extension, and
@@ -215,7 +216,7 @@ function validate_ir(job::CompilerJob{SPIRVCompilerTarget}, mod::LLVM.Module)
             ("SPV_ALTERA_arbitrary_precision_integers",
              "SPV_INTEL_arbitrary_precision_integers"))
         append!(errors, check_ir_values(mod, val -> has_i128(val.value_type),
-                                        "use of i128 value"))
+                                        "use of i128 value"; callers))
         for f in mod.functions
             ft = f.function_type
             byval = (get(f.parameter_attributes[i], :byval, nothing)
@@ -242,7 +243,9 @@ function validate_ir(job::CompilerJob{SPIRVCompilerTarget}, mod::LLVM.Module)
         else
             nothing
         end
-        reason === nothing || push!(errors, (reason, backtrace(inst), string(inst)))
+        reason === nothing && continue
+        push!(errors, (reason, backtrace(inst), string(inst)))
+        record_callers!(callers, errors[end], inst)
     end
 
     return errors
