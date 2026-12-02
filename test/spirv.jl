@@ -454,6 +454,38 @@ end
             occursin(r"\[\d+\] kernel", msg)
         end
     end
+
+    @test_throws_message(InvalidIRError,
+                         SPIRV.code_execution(mod.kernel, Tuple{Ptr{Int128}, Int128};
+                                              backend)) do msg
+        occursin("unsupported use of i128 value", msg) &&
+        occursin("[1] unsafe_store!", msg) &&
+        occursin(r"\[\d+\] kernel", msg)
+    end
+    @test_throws_message(InvalidIRError,
+                         SPIRV.code_execution(mod.kernel,
+                                              Tuple{Ptr{NTuple{2,VecElement{Int128}}},
+                                                    NTuple{2,VecElement{Int128}}};
+                                              backend)) do msg
+        occursin("unsupported use of i128 value", msg)
+    end
+    # (the Khronos translator crashes on unused ones too, also in aggregates)
+    unused(ptr, val) = (unsafe_store!(ptr, 1); return)
+    @testset "unused $T" for T in (Int128, Tuple{Int32,Int128})
+        @test_throws_message(InvalidIRError,
+                             SPIRV.code_execution(unused, Tuple{Ptr{Int}, T};
+                                                  backend)) do msg
+            occursin("unsupported i128 argument or return value", msg)
+        end
+    end
+    # (unless they're enabled by an extension)
+    @testset "$ext" for ext in ("SPV_ALTERA_arbitrary_precision_integers",
+                                "SPV_INTEL_arbitrary_precision_integers")
+        startswith(ext, "SPV_INTEL") && backend == :llvm && continue
+        asm, _ = SPIRV.code_execution(mod.kernel, Tuple{Ptr{Int128}, Int128}; backend,
+                                      extensions="+$ext")
+        @test occursin("OpTypeInt 128", asm)
+    end
 end
 
 end
