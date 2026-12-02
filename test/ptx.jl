@@ -1119,6 +1119,29 @@ end
                                             system_atomics=false)) do msg
         occursin("Reason: unsupported system-scope atomic operation (not supported on this platform", msg)
     end
+
+    # in a function with several callers, they are listed too
+    shared = @eval module $(gensym())
+        @noinline function add(p::Ptr{Int})
+            Base.llvmcall("""%ptr = inttoptr i64 %0 to i64*
+                             %old = atomicrmw add i64* %ptr, i64 1 monotonic, align 8
+                             ret void""", Cvoid, Tuple{Ptr{Int}}, p)
+            return
+        end
+        function kernel(p::Ptr{Int})
+            add(p)
+            add(p + 8)
+            return
+        end
+    end
+    @test_throws_message(InvalidIRError,
+                         PTX.code_execution(shared.kernel, Tuple{Ptr{Int}};
+                                            backend, cap=v"5.2")) do msg
+        occursin("Reason: unsupported system-scope atomic operation", msg) &&
+        occursin("Called from several places:", msg) &&
+        count("\n  kernel\n", msg) == 2
+    end
+
     # (libNVVM doesn't support sm_61)
     if backend === :nvptx
         asm, _ = PTX.code_execution(mod.kernel, Tuple{Ptr{Int}}; backend, cap=v"6.1")

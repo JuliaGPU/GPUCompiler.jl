@@ -564,7 +564,8 @@ end
 # target cannot run: it silently drops a system scope before sm_60, emits PTX that `ptxas`
 # or the driver reject, or aborts the process. Validation runs after `lower_syncscopes!`, so
 # the scopes are the ones NVPTX knows.
-function validate_ir(job::CompilerJob{PTXCompilerTarget}, mod::LLVM.Module)
+function validate_ir(job::CompilerJob{PTXCompilerTarget}, mod::LLVM.Module,
+                     callers=IRCallers())
     errors = IRError[]
     dl = mod.datalayout
     for f in mod.functions, bb in f.blocks, inst in bb.instructions
@@ -575,7 +576,9 @@ function validate_ir(job::CompilerJob{PTXCompilerTarget}, mod::LLVM.Module)
         else
             nothing
         end
-        reason === nothing || push!(errors, (reason, backtrace(inst), string(inst)))
+        reason === nothing && continue
+        push!(errors, (reason, backtrace(inst), string(inst)))
+        record_callers!(callers, errors[end], inst)
     end
     return errors
 end

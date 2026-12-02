@@ -3104,6 +3104,104 @@ end
     @test any(GPUCompiler.is_runtime_call, err.errors)
 end
 
+@testset "errors in functions with several callers" begin
+    function dynamic_call_error(kernel)
+        err = try
+            Native.code_execution(kernel, Tuple{Ptr{Float64},Float64})
+            nothing
+        catch err
+            err
+        end
+        @test err isa InvalidIRError
+        error = only(filter(error -> error[1] == GPUCompiler.DYNAMIC_CALL, err.errors))
+        return err, error
+    end
+    paths(err, error) = [[(frame.func, frame.line) for frame in chain]
+                         for chain in err.callers[error]]
+    # (other errors, e.g. a call to `pthread_getspecific` on macOS, can have callers too)
+    message(err, error) = sprint(showerror, InvalidIRError(err.job, [error], err.explanations,
+                                                           err.callers))
+
+    # each path is followed to the kernel, also when they share the call in `mid`
+    mod = @eval module $(gensym())
+        @noinline helper(x) = Base.inferencebarrier(sin)(x)::Float64
+        @noinline function mid(p, x)
+            unsafe_store!(p, helper(x))
+            return
+        end
+        function kernel(p, x)
+            unsafe_store!(p, helper(x))
+            unsafe_store!(p, helper(x + 1))
+            mid(p, x)
+            mid(p, x + 1)
+            return
+        end
+    end
+    mid = first(methods(mod.mid)).line
+    kernel = first(methods(mod.kernel)).line
+    err, error = dynamic_call_error(mod.kernel)
+    @test paths(err, error) == [[(:mid, mid + 1), (:kernel, kernel + 3)],
+                                [(:mid, mid + 1), (:kernel, kernel + 4)],
+                                [(:kernel, kernel + 1)],
+                                [(:kernel, kernel + 2)]]
+    msg = message(err, error)
+    @test count("Reason: unsupported $(GPUCompiler.DYNAMIC_CALL)", msg) == 1
+    @test occursin("Called from several places:", msg)
+    @test count(r"\nor\n", msg) == 3
+    @test !occursin("multiple call sites", msg)
+    @test !occursin("or elsewhere", msg)
+
+    # recursive calls are left out
+    mod = @eval module $(gensym())
+        @noinline helper(x, n) =
+            n <= 0 ? Base.inferencebarrier(sin)(x)::Float64 : helper(x, n - 1) + 1
+        function kernel(p, x)
+            unsafe_store!(p, helper(x, 1))
+            unsafe_store!(p, helper(x, 2))
+            return
+        end
+    end
+    kernel = first(methods(mod.kernel)).line
+    err, error = dynamic_call_error(mod.kernel)
+    @test paths(err, error) == [[(:kernel, kernel + 1)], [(:kernel, kernel + 2)]]
+
+    # paths through mutually recursive functions do not depend on the order they are found
+    mod = @eval module $(gensym())
+        @noinline f(x) = Base.inferencebarrier(sin)(x)::Float64
+        @noinline a(x, n) = f(x) + (n > 0 ? c(x, n - 1) : 0.0)
+        @noinline b(x, n) = 2 * f(x)
+        @noinline c(x, n) = a(x, n) + b(x, n)
+        function kernel(p, x)
+            unsafe_store!(p, a(x, 2))
+            return
+        end
+    end
+    line(f) = first(methods(f)).line
+    err, error = dynamic_call_error(mod.kernel)
+    @test paths(err, error) == [[(:a, line(mod.a)), (:kernel, line(mod.kernel) + 1)],
+                                [(:b, line(mod.b)), (:c, line(mod.c)), (:a, line(mod.a)),
+                                 (:kernel, line(mod.kernel) + 1)]]
+
+    # only a few paths are kept, and fewer are shown
+    mod = @eval module $(gensym())
+        @noinline helper(x) = Base.inferencebarrier(sin)(x)::Float64
+        function kernel(p, x)
+            unsafe_store!(p, helper(x))
+            unsafe_store!(p, helper(x + 1))
+            unsafe_store!(p, helper(x + 2))
+            unsafe_store!(p, helper(x + 3))
+            unsafe_store!(p, helper(x + 4))
+            unsafe_store!(p, helper(x + 5))
+            return
+        end
+    end
+    err, error = dynamic_call_error(mod.kernel)
+    @test length(err.callers[error]) == 5
+    msg = message(err, error)
+    @test count(r"\nor\n", msg) == 3
+    @test occursin("or elsewhere", msg)
+end
+
 @testset "explanations in Julia code" begin
     mod = @eval module $(gensym())
         f(x) = x + 1
