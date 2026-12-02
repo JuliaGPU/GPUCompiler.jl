@@ -1,6 +1,7 @@
 module GCN
 
 using ..GPUCompiler
+import GPUToolbox
 import LLVM
 import ..TestRuntime
 
@@ -21,7 +22,7 @@ function create_job(@nospecialize(func), @nospecialize(types); dev_isa="gfx900",
                     backend::Symbol=:external,
                     minthreads=nothing, maxthreads=nothing,
                     patch::Bool=false, exception_sites::Bool=false, kwargs...)
-    config_kwargs, kwargs = split_kwargs(kwargs, GPUCompiler.CONFIG_KWARGS)
+    config_kwargs, kwargs = GPUToolbox.partition_kwargs(kwargs, GPUCompiler.CONFIG_KWARGS)
     source = methodinstance(typeof(func), Base.to_tuple_type(types), Base.get_world_counter())
     target = GCNCompilerTarget(; dev_isa, backend, minthreads, maxthreads)
     params = CompilerParams(patch, exception_sites)

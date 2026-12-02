@@ -1,6 +1,7 @@
 module Metal
 
 using ..GPUCompiler
+import GPUToolbox
 import LLVM
 import ..TestRuntime
 
@@ -61,7 +62,7 @@ GPUCompiler.relocation_lowering(job::TableCompilerJob) =
 GPUCompiler.kernel_state_type(::TableCompilerJob) = TableKernelState
 
 function create_table_job(@nospecialize(func), @nospecialize(types); kwargs...)
-    config_kwargs, kwargs = split_kwargs(kwargs, GPUCompiler.CONFIG_KWARGS)
+    config_kwargs, kwargs = GPUToolbox.partition_kwargs(kwargs, GPUCompiler.CONFIG_KWARGS)
     source = methodinstance(typeof(func), Base.to_tuple_type(types), Base.get_world_counter())
     target = MetalCompilerTarget(; macos=v"12.2", metal=v"3.0", air=v"3.0")
     config = CompilerConfig(target, TableCompilerParams(); kernel=false, config_kwargs...)
@@ -77,7 +78,7 @@ code_native_table(@nospecialize(func), @nospecialize(types); kwargs...) =
 
 function create_job(@nospecialize(func), @nospecialize(types); minthreads=nothing, maxthreads=nothing,
                     exception_sites::Bool=false, kwargs...)
-    config_kwargs, kwargs = split_kwargs(kwargs, GPUCompiler.CONFIG_KWARGS)
+    config_kwargs, kwargs = GPUToolbox.partition_kwargs(kwargs, GPUCompiler.CONFIG_KWARGS)
     source = methodinstance(typeof(func), Base.to_tuple_type(types), Base.get_world_counter())
     target = MetalCompilerTarget(; macos=v"12.2", metal=v"3.0", air=v"3.0", minthreads, maxthreads)
     params = CompilerParams(exception_sites)
@@ -87,7 +88,7 @@ end
 
 function create_threaded_runtime_job(@nospecialize(func), @nospecialize(types);
                                      exception_sites::Bool=false, kwargs...)
-    config_kwargs, kwargs = split_kwargs(kwargs, GPUCompiler.CONFIG_KWARGS)
+    config_kwargs, kwargs = GPUToolbox.partition_kwargs(kwargs, GPUCompiler.CONFIG_KWARGS)
     source = methodinstance(typeof(func), Base.to_tuple_type(types), Base.get_world_counter())
     target = MetalCompilerTarget(; macos=v"12.2", metal=v"3.0", air=v"3.0")
     params = ThreadedRuntimeCompilerParams(exception_sites)

@@ -1,6 +1,7 @@
 module SPIRV
 
 using ..GPUCompiler
+import GPUToolbox
 import LLVM
 import ..TestRuntime
 
@@ -17,7 +18,7 @@ function create_job(@nospecialize(func), @nospecialize(types);
                    backend::Symbol, driver::Symbol=:generic, extensions::String="",
                    atomics::SPIRVAtomics=SPIRVAtomics(), exception_sites::Bool=false,
                    kwargs...)
-    config_kwargs, kwargs = split_kwargs(kwargs, GPUCompiler.CONFIG_KWARGS)
+    config_kwargs, kwargs = GPUToolbox.partition_kwargs(kwargs, GPUCompiler.CONFIG_KWARGS)
     source = methodinstance(typeof(func), Base.to_tuple_type(types), Base.get_world_counter())
     target = SPIRVCompilerTarget(; backend, validate=true, optimize=true, extensions, atomics,
                                    supports_fp16, supports_fp64, supports_bfloat16, driver)

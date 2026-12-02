@@ -1,6 +1,7 @@
 module PTX
 
 using ..GPUCompiler
+import GPUToolbox
 import LLVM
 import NVVM
 import ..TestRuntime
@@ -68,7 +69,7 @@ function create_job(@nospecialize(func), @nospecialize(types);
                     fastmath=false, system_atomics=true, target_debuginfo::Bool=false,
                     patch::Bool=false,
                     exception_sites::Bool=false, kwargs...)
-    config_kwargs, kwargs = split_kwargs(kwargs, GPUCompiler.CONFIG_KWARGS)
+    config_kwargs, kwargs = GPUToolbox.partition_kwargs(kwargs, GPUCompiler.CONFIG_KWARGS)
     source = methodinstance(typeof(func), Base.to_tuple_type(types), Base.get_world_counter())
     target = PTXCompilerTarget(; cap, ptx, feature_set, backend,
                                  minthreads, maxthreads, blocks_per_sm, maxregs,

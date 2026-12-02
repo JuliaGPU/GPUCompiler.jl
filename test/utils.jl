@@ -1,13 +1,15 @@
 # loading Highlights activates the HighlightsExt extension providing the renderer
 import Highlights
 
-@testset "split_kwargs" begin
+@testset "deprecated launch-macro helpers" begin
     kwargs = [:(a=1), :(b=2), :(c=3), :(d=4)]
     groups = GPUCompiler.split_kwargs(kwargs, [:a], [:b, :c])
-    @test length(groups) == 3
-    @test groups[1] == [:(a=1)]
-    @test groups[2] == [:(b=2), :(c=3)]
-    @test groups[3] == [:(d=4)]
+    @test groups == ([:(a=1)], [:(b=2), :(c=3)], [:(d=4)])
+
+    code = Expr(:block)
+    vars, var_exprs = GPUCompiler.assign_args!(code, Any[:x, :(y...)])
+    @test code.args == [:($(vars[1]) = x), :($(vars[2]) = y)]
+    @test var_exprs == [vars[1], :($(vars[2])...)]
 end
 
 @testset "failure dumps" begin
