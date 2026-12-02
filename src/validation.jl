@@ -146,6 +146,7 @@ const LAZY_FUNCTION    = "call to a lazy-initialized function"
 const DELAYED_BINDING  = "use of an undefined name"
 const NONCONST_GLOBAL  = "use of a non-constant global"
 const DYNAMIC_CALL     = "dynamic function invocation"
+const NO_METHOD        = "call with no matching method"
 const UNKNOWN_INTRINSIC = "call to an unknown LLVM intrinsic"
 const UNSUPPORTED_ALLOCATION = "allocation of an object with references"
 const UNSUPPORTED_CONSTANT = "use of a constant that is not isbits, a Symbol or a type"
@@ -155,7 +156,8 @@ function show_reason(io::IO, err::InvalidIRError, error::IRError)
     prefix = kind == STATIC_ASSERTION ? "Reason: $kind" : "Reason: unsupported $kind"
     printstyled(io, "\n$prefix"; color=:red)
     if meta !== nothing
-        if kind == RUNTIME_FUNCTION || kind == UNKNOWN_FUNCTION || kind == POINTER_FUNCTION || kind == DYNAMIC_CALL || kind == CCALL_FUNCTION || kind == LAZY_FUNCTION
+        if kind in (RUNTIME_FUNCTION, UNKNOWN_FUNCTION, POINTER_FUNCTION, DYNAMIC_CALL,
+                    NO_METHOD, CCALL_FUNCTION, LAZY_FUNCTION)
             printstyled(io, " (call to ", meta, ")"; color=:red)
         elseif kind == DELAYED_BINDING
             printstyled(io, " (use of '", meta, "')"; color=:red)
@@ -272,7 +274,7 @@ function check_ir(job, mod::LLVM.Module, relocs::Relocations=Relocations(); comp
     else
         emitted = Ref{Dict{String,Any}}()
         function (inst, error)
-            error[1] == DYNAMIC_CALL || return
+            error[1] in (DYNAMIC_CALL, NO_METHOD) || return
             explanation = try
                 isassigned(emitted) || (emitted[] = emitted_functions(mod, compiled))
                 explain_error(inst, error, emitted[], job.world)
@@ -581,6 +583,18 @@ function check_ir!(job, errors::Vector{IRError}, inst::LLVM.CallInst, relocs::Re
                 @safe_debug "Decoding arguments to jl_apply_generic failed" inst bb=inst.parent
                 push!(errors, (DYNAMIC_CALL, bt, nothing))
             end
+        elseif fn == "jl_f_throw_methoderror"
+            # from Julia 1.12, the inliner can turn a call into a throw through this builtin
+            # for argument types that no method matches, instead of dispatching it at run
+            # time
+            try
+                f = method_error_function(inst, relocs)
+                f === nothing && error("Unknown function")
+                push!(errors, (NO_METHOD, bt, something(f)))
+            catch e
+                @safe_debug "Decoding arguments to jl_f_throw_methoderror failed" inst bb=inst.parent
+                push!(errors, (NO_METHOD, bt, nothing))
+            end
 
         elseif fn == "jl_load_and_lookup" || fn == "ijl_load_and_lookup"
             try
@@ -638,6 +652,20 @@ function check_ir!(job, errors::Vector{IRError}, inst::LLVM.CallInst, relocs::Re
     end
 
     return errors
+end
+
+# The function that a call to `jl_f_throw_methoderror` has no method for, as `Some`, or
+# `nothing`. Like other builtins, it takes its arguments in a frame, starting with that
+# function. Julia's GC lowering shares one frame between all such calls in a function, and
+# stores the arguments right before each call, so take the last store to its first slot.
+function method_error_function(call::LLVM.CallInst, relocs::Relocations)
+    frame = call.arguments[2]
+    inst = call
+    while (inst = LLVM.prev(inst)) !== nothing
+        inst isa LLVM.StoreInst && inst.pointer_operand == frame || continue
+        return referenced_object(inst.value_operand, relocs)
+    end
+    return nothing
 end
 
 ## explanations
@@ -704,7 +732,8 @@ end
 # `(description, :likely)`, or as `(descriptions, :ambiguous)`; `nothing` if not found.
 function explain_error(inst::LLVM.Instruction, (kind, bt, meta)::IRError, emitted,
                        world::UInt)
-    kind == DYNAMIC_CALL || return nothing
+    kind in (DYNAMIC_CALL, NO_METHOD) || return nothing
+    method_error = kind == NO_METHOD
 
     # find the function that codegen emitted this code in, and the lines leading up to it
     loc = inst.debug_location
@@ -727,7 +756,7 @@ function explain_error(inst::LLVM.Instruction, (kind, bt, meta)::IRError, emitte
     mi = def isa MethodInstance ? def : def.def  # an `ABIOverride`
 
     if 0 < pc <= length(src.code)
-        description = describe_call(src, mi, pc, meta, world)
+        description = describe_call(src, mi, pc, meta, world; method_error)
         description === nothing || return (description, :exact)
     end
     candidates = filter(pc -> statement_lines(src, mi, pc) == lines, eachindex(src.code))
@@ -735,7 +764,7 @@ function explain_error(inst::LLVM.Instruction, (kind, bt, meta)::IRError, emitte
     descriptions = String[]
     for strict in (true, false)
         for pc in candidates
-            description = describe_call(src, mi, pc, meta, world; strict)
+            description = describe_call(src, mi, pc, meta, world; strict, method_error)
             description === nothing || push!(descriptions, description)
         end
         isempty(descriptions) || break
@@ -782,26 +811,37 @@ function constant_value(@nospecialize(x), world::UInt)
     return Some(x)
 end
 
+is_throw_methoderror(@nospecialize(f)) =
+    isdefined(Core, :throw_methoderror) && f === Core.throw_methoderror
+
 # Describe a call that is dispatched at run time, to `callee` if that was identified. When
-# `strict`, the call has to be to that callee, instead of possibly being to it.
+# `strict`, the call has to be to that callee, instead of possibly being to it. With
+# `method_error`, describe the call that a `Core.throw_methoderror(f, args...)` statement
+# throws for instead.
 function describe_call(src::CodeInfo, mi::MethodInstance, pc::Int, @nospecialize(callee),
-                       world::UInt; strict::Bool=false)
+                       world::UInt; strict::Bool=false, method_error::Bool=false)
     stmt = src.code[pc]
     # separate checks, so that inference narrows `stmt` to an `Expr`
     stmt isa Expr || return nothing
     stmt.head === :call || return nothing
-    f = constant_value(stmt.args[1], world)
+    call = stmt.args
+    if method_error
+        thrower = constant_value(call[1], world)
+        thrower !== nothing && is_throw_methoderror(something(thrower)) || return nothing
+        call = call[2:end]
+    end
+    f = constant_value(call[1], world)
     if callee !== nothing
         f === nothing && strict && return nothing
         f === nothing || something(f) === callee || return nothing
     end
-    args = join(("::$(value_type(src, mi, arg, world))" for arg in stmt.args[2:end]), ", ")
+    args = join(("::$(value_type(src, mi, arg, world))" for arg in call[2:end]), ", ")
     if f !== nothing
         something(f) isa Core.Builtin && return nothing
         return "$(something(f))($args)"
     end
     # a non-constant callee, e.g., one read from a global
-    callee = stmt.args[1]
+    callee = call[1]
     T = value_type(src, mi, callee, world)
     gr = callee isa Core.SSAValue ? global_read(src.code[callee.id]) : global_read(callee)
     name = gr === nothing ? "the callee" : string(gr)
