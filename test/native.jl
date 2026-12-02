@@ -3666,7 +3666,17 @@ end
         end
         go[] = true
         irs = fetch.(tasks)
-        all(i -> occursin("store i\$(Sys.WORD_SIZE) \$i,", irs[i]), 1:N) || exit(1)
+        # check which child each parent links in, not what the child's code looks like: on
+        # Julia 1.12, concurrent inference can leave `unsafe_store!` out of line in the
+        # child (fixed on release-1.12 by JuliaLang/julia#63080)
+        children(ir) = Set(parse(Int, m[1]) for m in eachmatch(r"@julia_child(\\d+)_\\d+", ir))
+        bad = filter(i -> children(irs[i]) != Set(i), 1:N)
+        if !isempty(bad)
+            for i in bad
+                println(stderr, "parent\$i links in the wrong children:\\n", irs[i])
+            end
+            exit(1)
+        end
         """
     cmd = `$(Base.julia_cmd()) --code-coverage=none --startup-file=no
            --project=$(Base.active_project()) --threads=8 -e $script`
