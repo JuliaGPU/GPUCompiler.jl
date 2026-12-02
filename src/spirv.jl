@@ -123,19 +123,24 @@ function spirv_atomic_extensions(atomics::SPIRVAtomics)
     return extensions
 end
 
+# Whether the `--spirv-ext` specifier `spec` enables (`true`) or disables (`false`) the
+# extension `ext`, or `nothing` if it doesn't mention it. The last entry that does decides.
+function spirv_extension_enabled(spec::AbstractString, ext::AbstractString)
+    enabled = nothing
+    for entry in filter(!isempty, strip.(split(spec, ',')))
+        if entry[1] in ('+', '-') && (entry[2:end] == ext || entry[2:end] == "all")
+            enabled = entry[1] == '+'
+        end
+    end
+    return enabled
+end
+
 # The `--spirv-ext` specifier to compile with: the target's, with the extensions its atomics
 # need enabled. The back-ends only declare the extensions that the module uses.
 function spirv_extensions(target::SPIRVCompilerTarget)
     spec = target.extensions
-    entries = filter(!isempty, strip.(split(spec, ',')))
     for ext in spirv_atomic_extensions(target.atomics)
-        # the last entry that mentions the extension decides
-        enabled = nothing
-        for entry in entries
-            if entry[1] in ('+', '-') && (entry[2:end] == ext || entry[2:end] == "all")
-                enabled = entry[1] == '+'
-            end
-        end
+        enabled = spirv_extension_enabled(spec, ext)
         if enabled === false
             error("The SPIR-V extension $ext, which the atomics of the target need, is disabled by its extensions $(repr(spec))")
         end
