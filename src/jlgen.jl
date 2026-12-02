@@ -591,6 +591,14 @@ const HAS_LLVM_GET_CIS = (
     )
 )
 
+# JuliaLang/julia#62303 added a `ci_order` argument to `jl_emit_native`, together with the
+# `jl_get_llvm_mi_cache_order` export; JuliaLang/julia#65269 removed both again. That
+# happened on 1.14 pre-releases and on master, and the revert is being backported, so
+# detect the export instead of trying to enumerate the affected versions.
+const JL_EMIT_NATIVE_TAKES_CI_ORDER = Libdl.dlsym(
+    unsafe_load(cglobal(:jl_libjulia_handle, Ptr{Cvoid})), :jl_get_llvm_mi_cache_order, throw_error = false
+) !== nothing
+
 @enum CompilationPolicy::Cint begin
     CompilationPolicyDefault = 0
     CompilationPolicyExtern = 1
@@ -909,7 +917,7 @@ function compile_method_instance(@nospecialize(job::CompilerJob))
                 push!(codeinfos, ci′::CodeInstance)
                 push!(codeinfos, src::CodeInfo)
             end
-            if VERSION >= v"1.14.0-DEV.2641"
+            if JL_EMIT_NATIVE_TAKES_CI_ORDER
                 @ccall jl_emit_native(codeinfos::Vector{Any}, C_NULL::Ptr{Cvoid}, ts_mod::LLVM.API.LLVMOrcThreadSafeModuleRef, Ref(params)::Ptr{Base.CodegenParams}, #=extern linkage=# false::Cint)::Ptr{Cvoid}
             else
                 @ccall jl_emit_native(codeinfos::Vector{Any}, ts_mod::LLVM.API.LLVMOrcThreadSafeModuleRef, Ref(params)::Ptr{Base.CodegenParams}, #=extern linkage=# false::Cint)::Ptr{Cvoid}
