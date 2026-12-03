@@ -3503,18 +3503,31 @@ end
         Base.Experimental.@overlay method_table kernel() = 1
     end
 
+    # an overlay of the function to compile is found through the view of its config
+    # (JuliaGPU/GPUCompiler.jl#208)
+    @test @filecheck begin
+        # before 1.12, overlay methods are named `julia__kernel_N`
+        @check_label "@{{(julia|j)_+kernel_[0-9]+}}"
+        @check "ret i64 1"
+        Native.code_llvm(mod.kernel, Tuple{}; mod.method_table)
+    end
+
     # reflection shows the method instance that is compiled
     job, _ = Native.create_job(mod.kernel, (); mod.method_table)
-    mi = generic_methodinstance(typeof(mod.kernel), Tuple{};
-                                method_table_view=GPUCompiler.method_table_view(job))
-    @test mi.def.external_mt === mod.method_table
-    job = CompilerJob(job; source=mi)
+    @test job.source.def.external_mt === mod.method_table
     lowered = only(GPUCompiler.code_lowered(job))
     @test lowered.code[end] == Core.ReturnNode(1)
     src, rt = only(GPUCompiler.code_typed(job))
     @test src.code[end] == Core.ReturnNode(1)
     @test rt === Int
     @test occursin("return 1", sprint(GPUCompiler.code_warntype, job))
+
+    # ... also when that is not the method the job's tables would select
+    job = CompilerJob(job; source=methodinstance(typeof(mod.kernel), Tuple{}))
+    lowered = only(GPUCompiler.code_lowered(job))
+    @test lowered.code[end] == Core.ReturnNode(0)
+    src, _ = only(GPUCompiler.code_typed(job))
+    @test src.code[end] == Core.ReturnNode(0)
 
     # ... also when its code is generated
     mod = @eval module $(gensym())
@@ -3524,11 +3537,118 @@ end
         Base.Experimental.@overlay method_table @generated kernel(x) = :(x + 1)
     end
     job, _ = Native.create_job(mod.kernel, (Int,); mod.method_table)
-    mi = generic_methodinstance(typeof(mod.kernel), Tuple{Int};
-                                method_table_view=GPUCompiler.method_table_view(job))
-    job = CompilerJob(job; source=mi)
     lowered = only(GPUCompiler.code_lowered(job))
     @test any(stmt -> Meta.isexpr(stmt, :call) && 1 in stmt.args, lowered.code)
+
+    # the function is looked up through the same view as the calls it makes
+    mod = @eval module $(gensym())
+        using ..GPUCompiler
+        Base.Experimental.@MethodTable(method_table)
+        Base.Experimental.@MethodTable(other_method_table)
+        kernel() = 0
+        function only_overlay end
+        Base.Experimental.@overlay other_method_table only_overlay() = 3
+        @noinline child() = 0
+        Base.Experimental.@overlay method_table @noinline child() = 1
+        function parent()
+            ptr = GPUCompiler.deferred_codegen(Val(typeof(child)), Val(Tuple{}))
+            ccall(ptr, Int, ())
+        end
+    end
+    tables = (mod.method_table, mod.other_method_table)
+    job, _ = Native.create_job(mod.kernel, (); method_table=tables)
+    config_view = GPUCompiler.method_table_view(job.config, job.world)
+    job_view = GPUCompiler.method_table_view(job)
+    @test typeof(config_view) == typeof(job_view)
+    @test config_view.world == job_view.world == job.world
+    @test config_view.tables == job_view.tables == collect(tables)
+    @test methodinstance(typeof(mod.kernel), Tuple{}, GPUCompiler.method_table_view(job)) ===
+          methodinstance(typeof(mod.kernel), Tuple{}, job.world) === job.source
+
+    # the overlay is picked up when it is added after compiling the function
+    @test @filecheck begin
+        @check_label "@julia_kernel"
+        @check "ret i64 0"
+        Native.code_llvm(mod.kernel, Tuple{}; method_table=tables)
+    end
+    @eval mod Base.Experimental.@overlay other_method_table kernel() = 1
+    @test @filecheck begin
+        @check_label "@{{(julia|j)_+kernel_[0-9]+}}"
+        @check "ret i64 1"
+        Native.code_llvm(mod.kernel, Tuple{}; method_table=tables)
+    end
+    # ... but not by a launch in a world from before it. `cached_lookup` caches by the world
+    # it is called in, which is the one to look the function up in.
+    @eval mod late() = 0
+    lookup() = let world = GPUCompiler.tls_world_age()
+        mi = methodinstance(typeof(mod.late), Tuple{},
+                            GPUCompiler.method_table_view(job.config, world))
+        isdefined(mi.def, :external_mt) ? 1 : 0
+    end
+    launch() = GPUCompiler.cached_lookup(lookup, Int, typeof(mod.late), Tuple{}, nothing)
+    old_world = Base.get_world_counter()
+    @eval mod Base.Experimental.@overlay method_table late() = 1
+    @test Base.invoke_in_world(old_world, launch) == 0
+    @test Base.invokelatest(launch) == 1
+    @test Base.invoke_in_world(old_world, launch) == 0
+
+    # ... from the first table that has one
+    @eval mod Base.Experimental.@overlay method_table kernel() = 2
+    @test @filecheck begin
+        @check_label "@{{(julia|j)_+kernel_[0-9]+}}"
+        @check "ret i64 2"
+        Native.code_llvm(mod.kernel, Tuple{}; method_table=tables)
+    end
+
+    # a function that only has an overlay method
+    @test @filecheck begin
+        @check_label "@{{(julia|j)_+only_overlay_[0-9]+}}"
+        @check "ret i64 3"
+        Native.code_llvm(mod.only_overlay, Tuple{}; method_table=tables)
+    end
+    @test_throws MethodError Native.create_job(mod.only_overlay, (); mod.method_table)
+    @test_throws MethodError methodinstance(typeof(mod.only_overlay), Tuple{}, job.world)
+
+    # deferred compilation looks up what to compile in the tables of the job that asks
+    @test @filecheck begin
+        @check_label "define {{.*}} @{{(julia|j)_+child_[0-9]+}}"
+        @check "ret i64 1"
+        Native.code_llvm(mod.parent, Tuple{}; method_table=tables, dump_module=true)
+    end
+end
+
+@testset "method tables of a back-end that only defines them for jobs" begin
+    mod = @eval module $(gensym())
+        using ..GPUCompiler
+        import ..Native
+        Base.Experimental.@MethodTable(method_table)
+
+        struct LegacyParams <: AbstractCompilerParams end
+        const LegacyJob = CompilerJob{NativeCompilerTarget,LegacyParams}
+        GPUCompiler.runtime_module(::LegacyJob) = Native.Runtime
+        GPUCompiler.method_tables(::LegacyJob) = (method_table,)
+
+        kernel() = child()
+        @inline child() = 0
+        Base.Experimental.@overlay method_table child() = 1
+        Base.Experimental.@overlay method_table kernel() = 2
+    end
+    config = CompilerConfig(NativeCompilerTarget(), mod.LegacyParams(); kernel=false)
+    world = Base.get_world_counter()
+    compiled(source) = JuliaContext() do ctx
+        string(GPUCompiler.compile(:llvm, CompilerJob(source, config, world))[1])
+    end
+
+    # the compiler uses the tables for the calls in the code
+    @test occursin("ret i64 1", compiled(methodinstance(typeof(mod.kernel), Tuple{}, world)))
+    # ... but the view of the config doesn't know them, and finds Julia's method
+    view = GPUCompiler.method_table_view(config, world)
+    @test methodinstance(typeof(mod.kernel), Tuple{}, view) ===
+          methodinstance(typeof(mod.kernel), Tuple{}, world)
+    # ... unlike the view of a job
+    job = CompilerJob(methodinstance(typeof(mod.kernel), Tuple{}, world), config, world)
+    source = methodinstance(typeof(mod.kernel), Tuple{}, GPUCompiler.method_table_view(job))
+    @test occursin("ret i64 2", compiled(source))
 end
 
 @testset "runtime functions from overlay methods" begin
