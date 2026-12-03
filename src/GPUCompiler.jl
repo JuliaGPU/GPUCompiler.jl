@@ -76,6 +76,7 @@ include("runtime.jl")
 # compiler implementation
 include("deprecated.jl")
 include("jlgen.jl")
+include("bindings.jl")
 include("irgen.jl")
 include("exception_sites.jl")
 include("determinism.jl")
