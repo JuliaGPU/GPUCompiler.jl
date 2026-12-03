@@ -123,19 +123,24 @@ function spirv_atomic_extensions(atomics::SPIRVAtomics)
     return extensions
 end
 
+# Whether the `--spirv-ext` specifier `spec` enables (`true`) or disables (`false`) the
+# extension `ext`, or `nothing` if it doesn't mention it. The last entry that does decides.
+function spirv_extension_enabled(spec::AbstractString, ext::AbstractString)
+    enabled = nothing
+    for entry in filter(!isempty, strip.(split(spec, ',')))
+        if entry[1] in ('+', '-') && (entry[2:end] == ext || entry[2:end] == "all")
+            enabled = entry[1] == '+'
+        end
+    end
+    return enabled
+end
+
 # The `--spirv-ext` specifier to compile with: the target's, with the extensions its atomics
 # need enabled. The back-ends only declare the extensions that the module uses.
 function spirv_extensions(target::SPIRVCompilerTarget)
     spec = target.extensions
-    entries = filter(!isempty, strip.(split(spec, ',')))
     for ext in spirv_atomic_extensions(target.atomics)
-        # the last entry that mentions the extension decides
-        enabled = nothing
-        for entry in entries
-            if entry[1] in ('+', '-') && (entry[2:end] == ext || entry[2:end] == "all")
-                enabled = entry[1] == '+'
-            end
-        end
+        enabled = spirv_extension_enabled(spec, ext)
         if enabled === false
             error("The SPIR-V extension $ext, which the atomics of the target need, is disabled by its extensions $(repr(spec))")
         end
@@ -182,6 +187,12 @@ function finish_module!(job::CompilerJob{SPIRVCompilerTarget}, mod::LLVM.Module,
     return entry
 end
 
+# whether the type `typ` is, or contains, a 128-bit integer
+has_i128(@nospecialize(typ::LLVMType)) =
+    typ == LLVM.IntType(128) ||
+    (typ isa Union{LLVM.VectorType,LLVM.ArrayType} && has_i128(typ.element_type)) ||
+    (typ isa LLVM.StructType && any(has_i128, LLVM.elements(typ)))
+
 function validate_ir(job::CompilerJob{SPIRVCompilerTarget}, mod::LLVM.Module)
     errors = IRError[]
 
@@ -195,6 +206,26 @@ function validate_ir(job::CompilerJob{SPIRVCompilerTarget}, mod::LLVM.Module)
     bfloat16 = job.config.target.supports_bfloat16
     if !bfloat16
         append!(errors, check_ir_values(mod, LLVM.BFloatType()))
+    end
+
+    # SPIR-V has no 128-bit integers without an arbitrary-precision integer extension, and
+    # the Khronos translator crashes on them, even in an unused kernel argument
+    # (the LLVM back-end only knows the ALTERA spelling, the Khronos translator both)
+    if !any(ext -> spirv_extension_enabled(job.config.target.extensions, ext) === true,
+            ("SPV_ALTERA_arbitrary_precision_integers",
+             "SPV_INTEL_arbitrary_precision_integers"))
+        append!(errors, check_ir_values(mod, val -> has_i128(val.value_type),
+                                        "use of i128 value"))
+        for f in mod.functions
+            ft = f.function_type
+            byval = (get(f.parameter_attributes[i], :byval, nothing)
+                     for i in 1:length(LLVM.parameters(ft)))
+            if has_i128(LLVM.return_type(ft)) || any(has_i128, LLVM.parameters(ft)) ||
+               any(attr -> attr !== nothing && has_i128(attr.value), byval)
+                push!(errors, ("i128 argument or return value of $(LLVM.name(f))",
+                               StackTraces.StackTrace(), nothing))
+            end
+        end
     end
 
     # atomics that `lower_atomics!` cannot lower, and `bfloat` operations that
