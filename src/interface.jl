@@ -115,9 +115,9 @@ Julia 1.11+, the job-level `cache_owner(job)` returns the pre-boxed token stored
 
 The default token covers the full `target` and `params` instances plus `always_inline`.
 That is sufficient because the inference inputs derived from a job — `method_table`,
-`method_tables`, `method_table_view`, `inference_params`, `optimization_params` and
-`julia_ir_passes` — must be pure functions of those values, so back-ends normally leave this
-untouched.
+`method_tables`, `method_table_view`, `inference_params`, `optimization_params`,
+`julia_ir_passes` and `always_inline_methods` — must be pure functions of those values, so
+back-ends normally leave this untouched.
 
 When overriding, the returned value must match under `===`/`jl_egal` after package-image
 deserialization: use immutable containers, and only reference mutable objects (like method
@@ -439,6 +439,7 @@ function get_interpreter(@nospecialize(job::CompilerJob))
                    inf_params=inference_params(job),
                    opt_params=optimization_params(job),
                    always_inline=job.config.always_inline,
+                   always_inline_methods=always_inline_methods(job),
                    julia_ir_passes=julia_ir_passes(job))
 end
 else
@@ -449,6 +450,7 @@ function get_interpreter(@nospecialize(job::CompilerJob))
                    inf_params=inference_params(job),
                    opt_params=optimization_params(job),
                    always_inline=job.config.always_inline,
+                   always_inline_methods=always_inline_methods(job),
                    julia_ir_passes=julia_ir_passes(job))
 end
 end
@@ -682,10 +684,10 @@ end # HAS_INTEGRATED_CACHE
 
 # the method table to use
 #
-# NOTE: these (like `inference_params`, `optimization_params` and `julia_ir_passes` below)
-#       may only depend on the job's world and its config's `target`/`params` values
-#       (+ `always_inline`); [`cache_owner`](@ref) relies on that to partition inference
-#       results correctly.
+# NOTE: these (like `inference_params`, `optimization_params`, `julia_ir_passes` and
+#       `always_inline_methods` below) may only depend on the job's world and its config's
+#       `target`/`params` values (+ `always_inline`); [`cache_owner`](@ref) relies on that
+#       to partition inference results correctly.
 # deprecate method_table on next-breaking release
 method_table(@nospecialize(job::CompilerJob)) = GLOBAL_METHOD_TABLE
 
@@ -773,6 +775,27 @@ function julia_ir_passes(@nospecialize(job::CompilerJob))
     end
     return passes
 end
+
+"""
+    always_inline_methods(job::CompilerJob)::Tuple{Vararg{Method}}
+
+Methods to inline into their callers in code compiled for `job`, as if `always_inline` were
+set for them only. Their specializations are marked cheap to inline, except for those of
+methods declared `@noinline`, and those that always throw unless declared `@inline`; Julia
+still decides per call, e.g. not where the call is annotated `@noinline`. Which method a call
+dispatches to doesn't change, and other methods follow Julia's usual policy. The default is
+`()`. Custom interpreters (see `get_interpreter`) have to implement this themselves.
+
+This is for methods that a back-end needs inlined but doesn't define itself, e.g. a Base
+wrapper whose arguments a Julia IR pass (see `julia_ir_passes`) has to see as constants.
+List every method that dispatch can select: Base may define, e.g., `println(x)` and
+`println(x1, x2)` next to `println(xs...)`.
+
+Like [`method_tables`](@ref), this may only depend on the job's `target` and `params` (see
+[`cache_owner`](@ref)), so return a fixed tuple.
+"""
+always_inline_methods(@nospecialize(job::CompilerJob)) = ()
+@public always_inline_methods
 
 # how much debuginfo to emit
 function llvm_debug_info(@nospecialize(job::CompilerJob))

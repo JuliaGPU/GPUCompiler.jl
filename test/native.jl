@@ -1629,6 +1629,72 @@ end
     @test :callee in mod.seen
 end
 
+@testset "always_inline_methods" begin
+    mod = @eval module $(gensym())
+        using ..GPUCompiler
+        import ..sink
+
+        # an expensive wrapper, and a more specific method of the same function
+        wrapper(xs...) = $(foldl((e, _) -> :($sink($e) + $sink(xs[1])), 1:100; init=:(xs[1])))
+        wrapper(x::Int) = $(foldl((e, _) -> :($sink($e) + $sink(x)), 1:100; init=:x))
+        @noinline never(xs...) = sink(xs[1])
+
+        # how often the optimizer finished a specialization of the vararg wrapper
+        const optimized = Ref(0)
+        function count!(interp, opt, ir)
+            opt.linfo.def === which(wrapper, Tuple{Vararg{Any}}) && (optimized[] += 1)
+            return ir
+        end
+
+        struct Params <: GPUCompiler.AbstractCompilerParams end
+        GPUCompiler.always_inline_methods(::CompilerJob{<:Any,Params}) =
+            (which(wrapper, Tuple{Vararg{Any}}), which(never, Tuple{Vararg{Any}}))
+        GPUCompiler.julia_ir_passes(job::CompilerJob{<:Any,Params}) =
+            (@invoke(GPUCompiler.julia_ir_passes(job::CompilerJob))..., count!)
+
+        struct DefaultParams <: GPUCompiler.AbstractCompilerParams end
+
+        caller(x) = (wrapper(x, x); never(x, x); nothing)
+        other_caller(x) = (wrapper(x, x); nothing)
+        specific_caller(x) = (wrapper(x); nothing)
+    end
+    vararg_wrapper = which(mod.wrapper, Tuple{Vararg{Any}})
+    specific_wrapper = which(mod.wrapper, Tuple{Int})
+    never = which(mod.never, Tuple{Vararg{Any}})
+
+    # the methods invoked by the optimized Julia IR of `f(::Int)`
+    function invoked(f, params)
+        source = methodinstance(typeof(f), Tuple{Int}, Base.get_world_counter())
+        config = CompilerConfig(NativeCompilerTarget(), params; kernel=false)
+        ci, _ = only(GPUCompiler.code_typed(CompilerJob(source, config)))
+        methods = Set{Method}()
+        for stmt in ci.code
+            Meta.isexpr(stmt, :invoke) || continue
+            callee = stmt.args[1]
+            callee isa Core.CodeInstance && (callee = callee.def)
+            push!(methods, callee.def)
+        end
+        return methods
+    end
+
+    # the listed methods are inlined, unless declared `@noinline`
+    callees = invoked(mod.caller, mod.Params())
+    @test vararg_wrapper ∉ callees
+    @test never ∈ callees
+
+    # also from the cache, into a caller compiled later
+    optimized = mod.optimized[]
+    @test optimized > 0
+    @test vararg_wrapper ∉ invoked(mod.other_caller, mod.Params())
+    @test mod.optimized[] == optimized
+
+    # other methods of the same function are not
+    @test specific_wrapper ∈ invoked(mod.specific_caller, mod.Params())
+
+    # and jobs that don't list the wrapper don't inline it
+    @test vararg_wrapper ∈ invoked(mod.other_caller, mod.DefaultParams())
+end
+
 @testset "throw arguments" begin
     mod = @eval module $(gensym())
         # an exception object that Julia can prove removable
