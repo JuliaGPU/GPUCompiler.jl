@@ -267,7 +267,7 @@ end
 function deferred_job(@nospecialize(spec), @nospecialize(job::CompilerJob))
     spec isa CompilerJob && return spec
     ft, tt = spec
-    return CompilerJob(methodinstance(ft, tt, job.world), job.config, job.world)
+    return CompilerJob(methodinstance(ft, tt, method_table_view(job)), job.config, job.world)
 end
 
 # In a module that Julia generated, give the legacy markers in the code of requests the

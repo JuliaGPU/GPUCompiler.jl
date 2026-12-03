@@ -680,21 +680,24 @@ end # HAS_INTEGRATED_CACHE
 @public supports_relocatable_ir
 @public GPUCompilerCacheToken, cache_owner, cached_results
 
-# the method table to use
+## method tables
 #
 # NOTE: these (like `inference_params`, `optimization_params` and `julia_ir_passes` below)
-#       may only depend on the job's world and its config's `target`/`params` values
+#       may only depend on the world and the config's `target`/`params` values
 #       (+ `always_inline`); [`cache_owner`](@ref) relies on that to partition inference
 #       results correctly.
+
 # deprecate method_table on next-breaking release
-method_table(@nospecialize(job::CompilerJob)) = GLOBAL_METHOD_TABLE
+method_table(@nospecialize(config::CompilerConfig)) = GLOBAL_METHOD_TABLE
+method_table(@nospecialize(job::CompilerJob)) = method_table(job.config)
 
 """
+    method_tables(config::CompilerConfig)::Tuple{Vararg{Core.MethodTable}}
     method_tables(job::CompilerJob)::Tuple{Vararg{Core.MethodTable}}
 
-The method tables with overlays for code compiled by `job`, ordered from most to least
+The method tables with overlays for code compiled with `config`, ordered from most to least
 specific: a method in an earlier table wins over one in a later table, even when the latter
-is more specific. The default is the job's [`method_table`](@ref).
+is more specific. The default is the [`method_table`](@ref).
 
 Back-ends that combine several tables, e.g., their own overlays with the ones from a package
 of device intrinsics, should return all of them here rather than override
@@ -712,25 +715,54 @@ applies to, and what isn't tracked.
 
     Binding overlays are experimental. Their semantics may change in a minor release.
 
-Like `method_table`, this may only depend on the job's `target` and `params` (see
-[`cache_owner`](@ref)).
+The tables may only depend on the `target` and `params` of the config (see
+[`cache_owner`](@ref)), so they are known before there is a job, which is what makes it
+possible to look up the function to compile in them (see [`method_table_view`](@ref)).
+Back-ends define the method for their config type, and have the one for jobs, which the
+compiler uses, forward to it:
+
+```julia
+GPUCompiler.method_tables(config::MyCompilerConfig) = (method_table, other_table)
+GPUCompiler.method_tables(job::MyCompilerJob) = GPUCompiler.method_tables(job.config)
+```
+
+A back-end that only defines the method for jobs keeps compiling what it did:
+`method_table_view(config, world)` doesn't know about its tables, so a function that is
+looked up through it is the one Julia would call. (What a job compiles deferred is looked up
+through the view of that job, which does.)
 """
+method_tables(@nospecialize(config::CompilerConfig)) = (method_table(config),)
 method_tables(@nospecialize(job::CompilerJob)) = (method_table(job),)
 @public method_tables
 
 """
+    method_table_view(config::CompilerConfig, world::UInt)::Core.Compiler.MethodTableView
     method_table_view(job::CompilerJob)::Core.Compiler.MethodTableView
 
-The view that inference uses to look up methods for `job`. The default stacks the tables
-from [`method_tables`](@ref), then [`SHARED_METHOD_TABLE`](@ref), over Base's method table.
+The view through which methods are looked up for code that is compiled with `config` in
+`world`, or by `job`: the tables from [`method_tables`](@ref), then
+[`SHARED_METHOD_TABLE`](@ref), over Base's method table. Inference uses it for the calls
+that the code makes. Use it with [`methodinstance`](@ref) to look up what to compile, so
+that the two agree, and an overlay of the function itself is found:
+
+```julia
+world = GPUCompiler.tls_world_age()
+source = methodinstance(typeof(f), tt, GPUCompiler.method_table_view(config, world))
+job = CompilerJob(source, config, world)
+```
 
 Back-ends should not need to override this. Ones that do replace the whole stack, including
-`SHARED_METHOD_TABLE`, so code compiled for them behaves as if it were compiled by Julia.
-Returning a view of another type also gives inference a different interpreter type, so the
-back-end doesn't share the inference code that GPUCompiler precompiles.
+`SHARED_METHOD_TABLE`, so code compiled for them behaves as if it were compiled by Julia;
+they should define both methods, like for `method_tables` (the one for a config as
+`method_table_view(config::MyCompilerConfig, world::UInt)`). Returning a view of another type
+also gives inference a different interpreter type, so the back-end doesn't share the
+inference code that GPUCompiler precompiles.
 """
+method_table_view(@nospecialize(config::CompilerConfig), world::UInt) =
+    stack_method_tables(world, method_tables(config)..., SHARED_METHOD_TABLE)
 method_table_view(@nospecialize(job::CompilerJob)) =
     stack_method_tables(job.world, method_tables(job)..., SHARED_METHOD_TABLE)
+@public method_table_view
 
 # the inference parameters to use when constructing the GPUInterpreter
 function inference_params(@nospecialize(job::CompilerJob))

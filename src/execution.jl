@@ -14,7 +14,10 @@ the method instance, build a `CompilerJob` and query the compiler's caches every
 function cufunction(f::F, tt::TT=Tuple{}; kwargs...) where {F,TT}
     fun, state = GPUCompiler.cached_lookup(Tuple{CuFunction,KernelState}, F, tt,
                                            (context(), values(kwargs))) do
-        cufunction_link(methodinstance(F, tt); kwargs...)
+        config = compiler_config(device(); kwargs...)
+        world = GPUCompiler.tls_world_age()     # the world the result is cached for
+        source = methodinstance(F, tt, GPUCompiler.method_table_view(config, world))
+        cufunction_link(CompilerJob(source, config, world))
     end
     return HostKernel{F,tt}(f, fun, state)
 end
