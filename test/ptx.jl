@@ -502,6 +502,18 @@ end
     @test !occursin("@\"jl_sym#", ir)
 end
 
+@testset "DWARF version" begin
+    # Julia links the globals for looking up C functions from a module of its own, which
+    # declares its DWARF version. That must not conflict with the target's.
+    mod = @eval module $(gensym())
+        kernel() = (ccall(:external_function, Cvoid, ()); return)
+    end
+    ir = @test_logs min_level=Base.CoreLogging.Warn sprint() do io
+        PTX.code_llvm(io, mod.kernel, Tuple{}; backend, dump_module=true, validate=false)
+    end
+    @test only(eachmatch(r"!\"Dwarf Version\", i32 (\d+)", ir))[1] == "2"
+end
+
 @testset "Julia value global names" begin
     # Julia's external codegen can name the declaration for this Symbol with `#`.
     # The final PTX path must see the sanitized Julia value global, not the original
