@@ -751,6 +751,21 @@ function fix_small_typeof_casts!(mod::LLVM.Module)
     return !isempty(casts)
 end
 
+# set the value of a module flag, keeping the behavior if it already exists
+function set_module_flag!(mod::LLVM.Module, name::String, value::Integer)
+    md = Metadata(ConstantInt(Int32(value)))
+    if haskey(mod.flags, name)
+        flags = mod.metadata["llvm.module.flags"].operands
+        for i in 1:length(flags)
+            behavior, key, _ = flags[i].operands
+            String(key) == name && (flags[i] = MDNode(Metadata[behavior, key, md]))
+        end
+    else
+        mod.flags[name, LLVM.ModuleFlagBehavior.Warning] = md
+    end
+    return
+end
+
 # Julia's runtime symbol lookup passes the library-handle global directly to
 # jl_load_and_lookup, whose third parameter is a generic pointer. On targets with a
 # nonzero global address space (e.g. GCN or SPIR-V), that produces invalid IR before optimization.
@@ -901,10 +916,6 @@ function compile_method_instance(@nospecialize(job::CompilerJob))
                     mod.datalayout = dl
                 end
             end
-            mod.flags["Dwarf Version", LLVM.ModuleFlagBehavior.Warning] =
-                Metadata(ConstantInt(dwarf_version(job.config.target)))
-            mod.flags["Debug Info Version", LLVM.ModuleFlagBehavior.Warning] =
-                Metadata(ConstantInt(DEBUG_METADATA_VERSION()))
         end
 
         # the native code moves the module out of `ts_mod` into a thread-safe module of its
@@ -961,6 +972,12 @@ function compile_method_instance(@nospecialize(job::CompilerJob))
     end
 
     fix_runtime_lookup_casts!(llvm_mod)
+
+    # declare the debug info we emit only now: Julia gives modules it creates its own DWARF
+    # version, and links some into ours, e.g. "globals" with the globals that look up C
+    # functions (1.11 to 1.13). LLVM warns when that conflicts with what our module declares.
+    set_module_flag!(llvm_mod, "Dwarf Version", dwarf_version(job.config.target))
+    set_module_flag!(llvm_mod, "Debug Info Version", DEBUG_METADATA_VERSION())
 
     # Since Julia 1.13, the caller is responsible for initializing global variables that
     # point to global values or bindings with their address in memory. Similarly on earlier
