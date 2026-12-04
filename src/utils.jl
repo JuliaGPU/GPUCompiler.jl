@@ -254,13 +254,19 @@ end
 # process-wide state relies on that, e.g. `_lookup_cache`. The lock must not be held
 # across a task switch, so `@unlocked` releases it for the annotated function. On Julia
 # 1.12 and later they do nothing, so process-wide state needs its own synchronization.
+#
+# Logging can switch tasks too: writing to a pipe or a terminal waits for libuv, and the
+# stock `ConsoleLogger` takes a lock that another task may hold while it writes. Log
+# messages come from LLVM.jl's diagnostic handler, from back-end hooks, etc, so the task
+# logs through a fresh logger that writes to `Core.stderr`, which doesn't wait, for as long
+# as it holds the lock. That bypasses custom loggers, like `@safe_warn` does.
 macro locked(ex)
     if VERSION >= v"1.12.0-DEV.769"
         return esc(ex)
     end
 
     def = splitdef(ex)
-    def[:body] = quote
+    locked_body = quote
         ccall(:jl_typeinf_lock_begin, Cvoid, ())
         try
             $(def[:body])
@@ -268,7 +274,33 @@ macro locked(ex)
             ccall(:jl_typeinf_lock_end, Cvoid, ())
         end
     end
+    def[:body] = if VERSION >= v"1.11-"
+        quote
+            Base.ScopedValues.@with(
+                Base.CoreLogging.CURRENT_LOGSTATE => $locked_logstate(), $locked_body)
+        end
+    else
+        task, logstate = gensym("task"), gensym("logstate")
+        quote
+            $task = Base.current_task()
+            $logstate = $task.logstate
+            $task.logstate = $locked_logstate()
+            try
+                $locked_body
+            finally
+                $task.logstate = $logstate
+            end
+        end
+    end
     esc(combinedef(def))
+end
+
+# keep the level of the task's logger, which is cached in its log state, as calling
+# `min_enabled_level` on a custom logger could switch tasks
+function locked_logstate()
+    min_level = Base.CoreLogging.current_logstate().min_enabled_level
+    io = IOContext(Core.stderr, :color=>STDERR_HAS_COLOR[])
+    return Base.CoreLogging.LogState(Logging.ConsoleLogger(io, min_level))
 end
 
 macro unlocked(ex)
