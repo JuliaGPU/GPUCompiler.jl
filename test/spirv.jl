@@ -542,6 +542,49 @@ end
     end
 end
 
+@testset "overflow from the back end's loop passes" begin
+    # the LLVM back-end's loop strength reduction and CodeGenPrepare turn this loop's
+    # counter into a 64-bit `OpIAddCarry`, which Intel's graphics compiler cannot link;
+    # for that driver the back end runs without them
+    mod = @eval module $(gensym())
+        function kernel(out::Core.LLVMPtr{Float64,1}, inp::Core.LLVMPtr{Float64,1},
+                        c::Int, chunk::Int, span::Int, cut::Float64)
+            start = c * chunk
+            len = min(start + chunk, span) - start
+            offset = len == 0 ? 0 : c % len
+            a1 = a2 = 0.0
+            for j in 0:(len - 1)
+                k = offset + j
+                k >= len && (k -= len)
+                k += start
+                x = unsafe_load(inp, k + 1)
+                x > cut || continue
+                a1 += x; a2 += x * x
+                unsafe_store!(out, a1 + a2, k + 1)
+            end
+            unsafe_store!(out, a1 - a2)
+            return
+        end
+    end
+    P = Core.LLVMPtr{Float64,1}
+    tt = Tuple{P, P, Int, Int, Int, Float64}
+
+    # if this check fails, the back end no longer emits the carry here, and the
+    # opt_level workaround in `mcgen` may no longer be needed
+    if backend == :llvm
+        @test @filecheck begin
+            @check "OpIAddCarry"
+            SPIRV.code_native(mod.kernel, tt; backend)
+        end
+    end
+
+    @test @filecheck begin
+        @check "OpFunction"
+        @check_not "OpIAddCarry"
+        SPIRV.code_native(mod.kernel, tt; backend, driver=:intel)
+    end
+end
+
 ############################################################################################
 
 @testset "asm" begin
