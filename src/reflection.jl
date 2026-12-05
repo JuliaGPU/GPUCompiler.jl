@@ -194,7 +194,7 @@ end
 
 function code_lowered(@nospecialize(job::CompilerJob); kwargs...)
     sig = job.source.specTypes  # XXX: can we just use the method instance?
-    code_lowered_by_type(sig; kwargs...)
+    code_lowered_by_type(sig; job.world, kwargs...)
 end
 
 function code_typed(@nospecialize(job::CompilerJob); interactive::Bool=false, kwargs...)
