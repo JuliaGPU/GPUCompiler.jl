@@ -676,6 +676,117 @@ end
 
     end
 
+    @testset "kernel parameter budget" begin
+        mod = @eval module $(gensym())
+            mutable struct Results
+                plan::Any
+                Results() = new(nothing)
+            end
+            function kernel(t::NTuple{64,Float32}, i::Int, out::Ptr{Float32})
+                unsafe_store!(out, @inbounds t[i])
+                return
+            end
+
+            # spilling `a` only moves padding before `b`, which spilling it then removes
+            struct Aligned
+                v::NTuple{2,VecElement{Float64}}
+            end
+            function padded(a::NTuple{4,Float32}, b::Aligned, out::Ptr{Float64})
+                unsafe_store!(out, a[1] + b.v[1].value)
+                return
+            end
+
+            # spilling either alone leaves `c` at the same offset, spilling both moves it
+            function jointly(a::NTuple{3,UInt32}, b::NTuple{3,UInt32}, c::UInt128,
+                             out::Ptr{UInt32})
+                unsafe_store!(out, a[1] + b[1] + c % UInt32)
+                return
+            end
+
+            using ..GPUCompiler: deferred_codegen
+            const TT = Tuple{NTuple{64,Float32},Int,Ptr{Ptr{Cvoid}}}
+            function recursive(t::NTuple{64,Float32}, i::Int, out::Ptr{Ptr{Cvoid}})
+                unsafe_store!(out, deferred_codegen(Val(typeof(recursive)), Val(TT)), i)
+                unsafe_store!(Ptr{Float32}(out), @inbounds t[i])
+                return
+            end
+        end
+        tt = (NTuple{64,Float32}, Int, Ptr{Float32})
+
+        # the budget only affects code generation: jobs share inferred code, but not results
+        # (without the Julia runtime, as Julia 1.10 and 1.11 pass the argument to it to throw
+        # a bounds error, even with `@inbounds`, and without validating the GPU runtime calls
+        # that replace that)
+        job, _ = Native.create_job(mod.kernel, tt; kernel=true, jlruntime=false,
+                                   validate=false)
+        small_job, _ = Native.create_job(mod.kernel, tt; kernel=true, jlruntime=false,
+                                         validate=false, kernel_param_budget=64)
+        @test job.config != small_job.config
+        @test hash(job.config) != hash(small_job.config)
+        @test GPUCompiler.cache_owner(job) == GPUCompiler.cache_owner(small_job)
+        @test CompilerConfig(small_job.config).kernel_param_budget == 64
+
+        plans = map((job, small_job)) do job
+            JuliaContext() do ctx
+                _, meta = GPUCompiler.compile(:llvm, job)
+                meta.param_spill
+            end
+        end
+        @test plans[1] === nothing
+        @test plans[2] == GPUCompiler.ParamSpillPlan([GPUCompiler.SpilledParam(2, 256, 4)],
+                                                     Int[], 24)
+
+        @static if GPUCompiler.HAS_INTEGRATED_CACHE
+            res = GPUCompiler.cached_results(mod.Results, job)
+            small_res = GPUCompiler.cached_results(mod.Results, small_job)
+            @test res isa mod.Results && small_res isa mod.Results
+            @test res !== small_res
+        end
+
+        # the runtime library doesn't depend on it
+        @test GPUCompiler.runtime_config(job) == GPUCompiler.runtime_config(small_job)
+
+        pjob, _ = Native.create_job(mod.padded, (NTuple{4,Float32}, mod.Aligned, Ptr{Float64});
+                                    kernel=true, jlruntime=false, validate=false,
+                                    kernel_param_budget=24)
+        @test JuliaContext() do ctx
+            GPUCompiler.compile(:llvm, pjob)[2].param_spill
+        end == GPUCompiler.ParamSpillPlan([GPUCompiler.SpilledParam(2, 16, 4),
+                                           GPUCompiler.SpilledParam(3, 16, 16)], Int[], 24)
+
+        # (UInt128 is only 16-byte aligned since Julia 1.12)
+        if Base.datatype_alignment(UInt128) == 16
+            jjob, _ = Native.create_job(mod.jointly,
+                                        (NTuple{3,UInt32}, NTuple{3,UInt32}, UInt128,
+                                         Ptr{UInt32});
+                                        kernel=true, jlruntime=false, validate=false,
+                                        kernel_param_budget=40)
+            @test JuliaContext() do ctx
+                GPUCompiler.compile(:llvm, jjob)[2].param_spill
+            end == GPUCompiler.ParamSpillPlan([GPUCompiler.SpilledParam(2, 12, 4),
+                                               GPUCompiler.SpilledParam(3, 12, 4)],
+                                              Int[], 40)
+        end
+
+        # device code would call the kernel with its arguments by value
+        rjob, _ = Native.create_job(mod.recursive, mod.TT; kernel=true, jlruntime=false,
+                                    validate=false, kernel_param_budget=64)
+        @test_throws "can't be requested from device code" JuliaContext() do ctx
+            GPUCompiler.compile(:llvm, rjob)
+        end
+
+        # the target has to support it
+        mod2 = @eval module $(gensym())
+            kernel() = return
+        end
+        source = GPUCompiler.methodinstance(typeof(mod2.kernel), Tuple{})
+        config = CompilerConfig(BPFCompilerTarget(), Native.CompilerParams();
+                                kernel=true, kernel_param_budget=64, validate=false)
+        @test_throws "does not support a kernel_param_budget" JuliaContext() do ctx
+            GPUCompiler.compile(:llvm, CompilerJob(source, config))
+        end
+    end
+
     @testset "runtime cache invalidation" begin
         # The assembled runtime cache must follow Julia's CodeInstance invalidation. Runtime
         # functions are ordinary Julia methods and can be redefined during a session.
