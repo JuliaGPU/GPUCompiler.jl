@@ -198,7 +198,8 @@ end
 # into the toplevel module, making the kernel's entry ABI and LLVM opt level irrelevant.
 function runtime_config(@nospecialize(job::CompilerJob))
     CompilerConfig(job.config; kernel=false, entry_abi=:specfunc, opt_level=0,
-                   toplevel=false, only_entry=false, strip=false, name=nothing)
+                   toplevel=false, only_entry=false, strip=false, name=nothing,
+                   kernel_param_budget=nothing)
 end
 
 # build the runtime library, returning its bitcode
