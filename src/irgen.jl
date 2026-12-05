@@ -827,7 +827,10 @@ end
 function is_pointer_derivation_inst(v)
     return v isa LLVM.BitCastInst ||
            v isa LLVM.GetElementPtrInst ||
-           v isa LLVM.AddrSpaceCastInst
+           v isa LLVM.AddrSpaceCastInst ||
+           # a pointer that may be derived from the root
+           ((v isa LLVM.PHIInst || v isa LLVM.SelectInst) &&
+            LLVM.value_type(v) isa LLVM.PointerType)
 end
 
 function strip_julia_const_region_metadata_from_derived_uses!(root)

@@ -661,6 +661,232 @@ end
         PTX.code_llvm(mod.kernel, Tuple{Ptr{Int64}}; backend, kernel=true, dump_module=true)
     end
 end
+
+@testset "kernel parameter budget" begin
+    mod = @eval module $(gensym())
+        const T = NTuple{64,Float32}
+
+        # indexes the argument dynamically, which by value needs a local copy
+        function kernel(t::T, i::Int, out::Ptr{Float32})
+            unsafe_store!(out, @inbounds t[i])
+            return
+        end
+
+        # copies the argument
+        copy(t::T, out::Ptr{T}) = (unsafe_store!(out, t); return)
+
+        # a ghost argument before the large one
+        ghost(::Val, t::T, i::Int, out::Ptr{Float32}) = kernel(t, i, out)
+
+        @noinline child(t, i) = @inbounds t[i]
+        function noinline(t::T, i::Int, out::Ptr{Float32})
+            unsafe_store!(out, child(t, i))
+            return
+        end
+
+        # Julia checks the address of a field it loads in a loop against null
+        struct Vec
+            ptr::Core.LLVMPtr{Int,1}
+            len::Int
+        end
+        Base.length(v::Vec) = v.len
+        Base.getindex(v::Vec, i::Int) = unsafe_load(v.ptr, i)
+        struct Segments
+            offsets::Vec
+            pad::NTuple{40,Int}
+        end
+        function search(s::Segments, i::Int, out::Ptr{Int})
+            lo, hi = 1, length(s.offsets)
+            @inbounds while lo < hi
+                mid = (lo + hi) >> 1
+                s.offsets[mid] < i ? (lo = mid + 1) : (hi = mid)
+            end
+            unsafe_store!(out, lo)
+            return
+        end
+    end
+    (; ParamSpillPlan, SpilledParam, ParamBudgetError) = GPUCompiler
+    T = mod.T
+    # (Julia 1.10 and 1.11 emit bounds checks for `@inbounds` tuple indexing, which the test
+    # runtime can't report)
+    plan(f, tt; kwargs...) =
+        PTX.code_execution(f, tt; backend, validate=false, kwargs...)[2].param_spill
+
+    # with the 8-byte kernel state, the parameters take 8 + 256 + 8 + 8 bytes
+    tt = Tuple{T,Int,Ptr{Float32}}
+    @test plan(mod.kernel, tt) === nothing
+    @test plan(mod.kernel, tt; kernel_param_budget=280) ==
+          ParamSpillPlan(SpilledParam[], 280)
+    @test plan(mod.kernel, tt; kernel_param_budget=279) ==
+          ParamSpillPlan([SpilledParam(2, 256, 4, false)], 32)
+
+    # the parameter becomes a global pointer, loaded from without a local copy
+    @test @filecheck begin
+        @check_label "define ptx_kernel void @_Z6kernel"
+        @check_same cond=opaque_ptrs "ptr addrspace(1) {{.*}}readonly align 4 {{.*}}dereferenceable(256)"
+        @check_same cond=typed_ptrs "[64 x float] addrspace(1)* {{.*}}readonly align 4 {{.*}}dereferenceable(256)"
+        @check_not "alloca"
+        @check "load {{.*}}addrspace(1)"
+        PTX.code_llvm(mod.kernel, tt; backend, kernel=true, kernel_param_budget=279)
+    end
+    if :NVPTX in LLVM.backends()
+        @test @filecheck begin
+            @check_not ".local"
+            @check "ld.global"
+            PTX.code_native(mod.kernel, tt; backend, kernel=true, kernel_param_budget=279)
+        end
+    end
+
+    # the argument keeps its debug location (which Julia only emits when running with -g2)
+    if LLVM.version() >= v"18" && Base.JLOptions().debug_level >= 2
+        @test @filecheck begin
+            @check "dbg{{.}}declare({{(metadata )?}}ptr addrspace(1) %"
+            PTX.code_llvm(mod.kernel, tt; backend, kernel=true, kernel_param_budget=279,
+                          target_debuginfo=true, debug_level=2, optimize=false,
+                          raw=true, debuginfo=:source)
+        end
+    end
+
+    # parameters that don't fit even then
+    msg = try
+        plan(mod.kernel, tt; kernel_param_budget=31)
+        ""
+    catch err
+        @test err isa ParamBudgetError
+        @test err.plan == ParamSpillPlan([SpilledParam(2, 256, 4, false)], 32)
+        sprint(showerror, err)
+    end
+    @test occursin("take 32 bytes, which exceeds the limit of 31 bytes", msg)
+    @test occursin("kernel state: 8 bytes", msg)
+    @test occursin("argument 1 ($T): 8 bytes, a pointer to its 256 bytes in memory", msg)
+
+    # copying the argument reads from the global pointer
+    @test plan(mod.copy, Tuple{T,Ptr{T}}; kernel_param_budget=64) ==
+          ParamSpillPlan([SpilledParam(2, 256, 4, false)], 24)
+    @test @filecheck begin
+        @check_label "define ptx_kernel void @_Z4copy"
+        @check "call void @llvm.memcpy.p0{{.*}}.p1{{.*}}"
+        PTX.code_llvm(mod.copy, Tuple{T,Ptr{T}}; backend, kernel=true, optimize=false,
+                      kernel_param_budget=64)
+    end
+
+    # positions count arguments that aren't passed
+    @test plan(mod.ghost, Tuple{Val{1},T,Int,Ptr{Float32}}; kernel_param_budget=64) ==
+          ParamSpillPlan([SpilledParam(3, 256, 4, false)], 32)
+
+    # the function is an argument too
+    t = ntuple(Float32, 64)
+    closure = (i, out) -> (unsafe_store!(out, @inbounds t[i]); nothing)
+    @test plan(closure, Tuple{Int,Ptr{Float32}}; kernel_param_budget=64) ==
+          ParamSpillPlan([SpilledParam(1, 256, 4, false)], 32)
+
+    # functions that aren't inlined get a generic pointer
+    @test plan(mod.noinline, Tuple{T,Int,Ptr{Float32}}; kernel_param_budget=64) ==
+          ParamSpillPlan([SpilledParam(2, 256, 4, false)], 32)
+    @test @filecheck begin
+        @check_label "define ptx_kernel void @_Z8noinline"
+        @check "addrspacecast {{.*}}addrspace(1){{.*}} to"
+        @check "call {{.*}}@{{(julia|j)_child_[0-9]+}}"
+        PTX.code_llvm(mod.noinline, Tuple{T,Int,Ptr{Float32}}; backend, kernel=true,
+                      kernel_param_budget=64)
+    end
+
+    # comparing the pointer against null
+    @test plan(mod.search, Tuple{mod.Segments,Int,Ptr{Int}}; kernel_param_budget=100) ==
+          ParamSpillPlan([SpilledParam(2, 336, 8, false)], 32)
+
+    # uses that Julia doesn't emit for immutable arguments
+    if opaque_ptrs
+        nocapture = LLVM.version() >= v"21" ? "captures(none)" : "nocapture"
+        ptx_job, _ = PTX.create_job(mod.kernel, tt; backend, kernel=true)
+        spirv_job = CompilerJob(ptx_job.source,
+                                CompilerConfig(SPIRVCompilerTarget(), ptx_job.config.params))
+        JuliaContext() do ctx
+            ir = parse(LLVM.Module, """
+                declare void @unknown(ptr)
+                declare void @reader(ptr $nocapture readonly)
+                declare void @aligned(ptr $nocapture readonly align 16)
+                declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+
+                define void @kernel(ptr $nocapture readonly %ok, ptr readonly %captured,
+                                    ptr $nocapture %written, ptr $nocapture readonly %stored,
+                                    ptr $nocapture readonly %selected,
+                                    ptr $nocapture readonly %compared,
+                                    ptr $nocapture readonly %volatile,
+                                    ptr $nocapture readonly %called,
+                                    ptr $nocapture readonly %passed,
+                                    ptr $nocapture readonly %overaligned,
+                                    ptr $nocapture readonly %offset,
+                                    ptr $nocapture readonly %local,
+                                    ptr $nocapture readonly %volcopy,
+                                    ptr %out, i1 %cond, i64 %i) {
+                  %gep = getelementptr inbounds i8, ptr %ok, i64 8
+                  %val = load i64, ptr %gep
+                  %null = icmp eq ptr %gep, null
+                  call void @llvm.memcpy.p0.p0.i64(ptr %out, ptr %ok, i64 8, i1 false)
+                  store ptr %stored, ptr %out
+                  %sel = select i1 %cond, ptr %selected, ptr %out
+                  %cmp = icmp ult ptr %compared, %out
+                  %vol = load volatile i64, ptr %volatile
+                  call void @unknown(ptr %called)
+                  call void @reader(ptr %passed)
+                  call void @aligned(ptr %overaligned)
+                  %wrapped = getelementptr i8, ptr %offset, i64 %i
+                  %null2 = icmp eq ptr %wrapped, null
+                  %stack = addrspacecast ptr %local to ptr addrspace(5)
+                  call void @llvm.memcpy.p0.p0.i64(ptr %out, ptr %volcopy, i64 8, i1 true)
+                  ret void
+                }""")
+            f = ir.functions["kernel"]
+            obstacle(job, i) = GPUCompiler.param_spill_obstacle(job, LLVM.parameters(f)[i], 8)
+            @test obstacle(ptx_job, 1) === nothing
+            @test obstacle(ptx_job, 2) == "its address may be captured"
+            @test obstacle(ptx_job, 3) == "it may be written to"
+            @test obstacle(ptx_job, 4) == "its address is used by `store`"
+            @test obstacle(ptx_job, 5) == "its address is used by `select`"
+            @test obstacle(ptx_job, 6) == "its address is used by `icmp`"
+            @test obstacle(ptx_job, 7) == "it is loaded from with a volatile load"
+            @test obstacle(ptx_job, 8) ==
+                  "it is passed to `unknown`, which may write to it or capture it"
+            @test obstacle(ptx_job, 9) === nothing
+            @test obstacle(spirv_job, 9) == "it is passed to `reader`"
+            @test obstacle(ptx_job, 10) ==
+                  "it is passed to `aligned`, which requires a larger alignment"
+            # (a GEP that isn't `inbounds` could wrap around to null)
+            @test obstacle(ptx_job, 11) == "its address is used by `icmp`"
+            @test obstacle(ptx_job, 12) == "its address is cast to address space 5"
+            @test obstacle(ptx_job, 13) == "it is passed to `llvm.memcpy.p0.p0.i64`"
+            dispose(ir)
+
+            # a copy is written by the kernel, so loads from it lose Julia's metadata for
+            # constant memory, also through merged pointers
+            ir = parse(LLVM.Module, """
+                define void @kernel(ptr %copy, ptr %other, i1 %cond) {
+                top:
+                  %sel = select i1 %cond, ptr %copy, ptr %other
+                  %a = load i64, ptr %sel, !invariant.load !0
+                  br i1 %cond, label %l, label %r
+                l:
+                  br label %r
+                r:
+                  %phi = phi ptr [ %copy, %top ], [ %other, %l ]
+                  %b = load i64, ptr %phi, !invariant.load !0
+                  %c = load i64, ptr %other, !invariant.load !0
+                  ret void
+                }
+                !0 = !{}""")
+            f = ir.functions["kernel"]
+            GPUCompiler.strip_julia_const_region_metadata_from_derived_uses!(
+                LLVM.parameters(f)[1])
+            loads = Dict(LLVM.name(inst) => inst for bb in LLVM.blocks(f)
+                         for inst in LLVM.instructions(bb) if inst isa LLVM.LoadInst)
+            @test !haskey(LLVM.metadata(loads["a"]), LLVM.MD_invariant_load)
+            @test !haskey(LLVM.metadata(loads["b"]), LLVM.MD_invariant_load)
+            @test haskey(LLVM.metadata(loads["c"]), LLVM.MD_invariant_load)
+            dispose(ir)
+        end
+    end
+end
 end
 
 @testset "Mock Enzyme" begin

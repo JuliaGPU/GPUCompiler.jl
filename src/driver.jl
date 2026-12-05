@@ -423,6 +423,13 @@ end
             entry_fn = compiled[job.source].func
         end
         entry = ir.functions[entry_fn]
+
+        # pass arguments that don't fit the budget through memory. not for deferred jobs,
+        # e.g. kernels launched from device code, whose arguments the host doesn't upload.
+        param_spill = nothing
+        if job.config.kernel && job.config.toplevel && job.config.kernel_param_budget !== nothing
+            entry, param_spill = spill_params!(job, ir, entry)
+        end
     end
 
     # finalize the current module. this needs to happen before linking deferred modules,
@@ -463,6 +470,13 @@ end
                 # requested job, so they are compiled for each one (which can make kernels
                 # requested from different levels of nesting get the same name).
                 dyn_entry_fn = get(jobs, dyn_job, nothing)
+                # device code would call the kernel by value (also when compiling it again
+                # by value, which would result in two kernels with the same name)
+                if dyn_job.source == job.source && dyn_job.config.kernel &&
+                   param_spill !== nothing && !isempty(param_spill.spilled)
+                    error("A kernel that takes arguments through memory to fit its ",
+                          "kernel_param_budget can't be requested from device code")
+                end
                 if dyn_entry_fn === nothing
                     # We are potentially calling into a sibling compiler (Enzyme)
                     # which was loaded in a newer world.
@@ -720,9 +734,9 @@ end
         with_sites = job.config.toplevel && uses_exception_sites(job)
     end
     if with_sites
-        return ir, (; entry, compiled, relocations, exception_sites)
+        return ir, (; entry, compiled, relocations, exception_sites, param_spill)
     end
-    return ir, (; entry, compiled, relocations)
+    return ir, (; entry, compiled, relocations, param_spill)
 end
 
 # Compatibility for back-ends that resolve relocations during `emit_llvm`.
