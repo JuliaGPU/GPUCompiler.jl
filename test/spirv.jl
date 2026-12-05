@@ -83,6 +83,72 @@ end
     end
 end
 
+@testset "kernel parameter budget" begin
+    mod = @eval module $(gensym())
+        const T = NTuple{64,Float32}
+
+        # Julia guards loads from a field of a field with a null check of its address
+        struct Vec
+            ptr::Core.LLVMPtr{Int,1}
+            len::Int
+        end
+        Base.length(v::Vec) = v.len
+        Base.getindex(v::Vec, i::Int) = unsafe_load(v.ptr, i)
+        struct Segments
+            offsets::Vec
+            pad::NTuple{40,Int}
+        end
+        function search(s::Segments, i::Int, out::Ptr{Int})
+            lo, hi = 1, length(s.offsets)
+            @inbounds while lo < hi
+                mid = (lo + hi) >> 1
+                s.offsets[mid] < i ? (lo = mid + 1) : (hi = mid)
+            end
+            unsafe_store!(out, lo)
+            return
+        end
+
+        function kernel(t::T, i::Int, out::Ptr{Float32})
+            unsafe_store!(out, @inbounds t[i])
+            return
+        end
+
+        # Julia's address spaces are private memory here, so a function that isn't inlined
+        # can't take a pointer to global memory
+        @noinline child(t, i) = @inbounds t[i]
+        function noinline(t::T, u::NTuple{32,Float32}, i::Int, out::Ptr{Float32})
+            unsafe_store!(out, child(t, i) + @inbounds u[i])
+            return
+        end
+    end
+    (; ParamSpillPlan, SpilledParam, ParamBudgetError) = GPUCompiler
+    T = mod.T
+    plan(f, tt; kwargs...) = SPIRV.code_execution(f, tt; backend, kwargs...)[2].param_spill
+
+    tt = Tuple{T,Int,Ptr{Float32}}
+    @test plan(mod.kernel, tt; kernel_param_budget=272) ==
+          ParamSpillPlan(SpilledParam[], Int[], 272)
+    @test plan(mod.kernel, tt; kernel_param_budget=271) ==
+          ParamSpillPlan([SpilledParam(2, 256, 4)], Int[], 24)
+    @test @filecheck begin
+        @check_label "define spir_kernel void @_Z6kernel"
+        @check_same cond=opaque_ptrs "(ptr addrspace(1) {{.*}}readonly align 4 {{.*}}dereferenceable(256)"
+        @check_same cond=typed_ptrs "([64 x float] addrspace(1)* {{.*}}readonly align 4 {{.*}}dereferenceable(256)"
+        @check_not "alloca"
+        @check "load {{.*}}addrspace(1)"
+        SPIRV.code_llvm(mod.kernel, tt; backend, kernel=true, kernel_param_budget=271)
+    end
+
+    tt = Tuple{T,NTuple{32,Float32},Int,Ptr{Float32}}
+    @test plan(mod.noinline, tt; kernel_param_budget=300) ==
+          ParamSpillPlan([SpilledParam(3, 128, 4)], [2], 280)
+    @test_throws ParamBudgetError plan(mod.noinline, tt; kernel_param_budget=200)
+
+    # comparing the pointer against null
+    @test plan(mod.search, Tuple{mod.Segments,Int,Ptr{Int}}; kernel_param_budget=100) ==
+          ParamSpillPlan([SpilledParam(2, 336, 8)], Int[], 24)
+end
+
 @testset "exception strings" begin
     # the exception name and backtrace strings are globals in the cross-workgroup address
     # space, so the reporting runtime should accept them there without a cast.

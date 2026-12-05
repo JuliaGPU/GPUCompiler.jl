@@ -170,6 +170,10 @@ isintrinsic(@nospecialize(job::CompilerJob{SPIRVCompilerTarget}), fn::String) =
 # translator does not support
 optimization_options(@nospecialize(target::SPIRVCompilerTarget)) = (; switch_to_lookup=false)
 
+# CrossWorkgroup. Julia's address spaces become Function (private) pointers, which a global
+# pointer can't be cast to, so only arguments whose uses can all be rewritten are spilled.
+param_spill_address_space(@nospecialize(job::CompilerJob{SPIRVCompilerTarget})) = 1
+
 function finish_module!(job::CompilerJob{SPIRVCompilerTarget}, mod::LLVM.Module,
                         entry::LLVM.Function)
     # update calling convention
