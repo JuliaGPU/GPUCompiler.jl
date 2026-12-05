@@ -60,6 +60,38 @@ end
     @test success(proc)
 end
 
+@testset "logging during compilation" begin
+    # before Julia 1.12, compilation holds Julia's codegen lock, and a task waiting for it
+    # spins without yielding. if logging switches tasks, e.g. while writing to a pipe, to
+    # one that needs the lock, neither makes progress. this runs in a separate process,
+    # with stderr piped, that we can kill.
+    script = """
+        using GPUCompiler, LLVM
+        include($(repr(joinpath(@__DIR__, "helpers", "runtime.jl"))))
+        include($(repr(joinpath(@__DIR__, "helpers", "native.jl"))))
+        function GPUCompiler.finish_module!(@nospecialize(job::Native.NativeCompilerJob),
+                                            mod::LLVM.Module, entry::LLVM.Function)
+            # a task that needs Julia's codegen, which runs if the warning switches tasks
+            schedule(Task(() -> Base.invokelatest(eval(:(() -> 42)))))
+            @warn "logging during compilation"
+            return entry
+        end
+        kernel(p) = (unsafe_store!(p, 1); return)
+        Native.code_llvm(devnull, kernel, Tuple{Ptr{Int}})
+        """
+    cmd = `$(Base.julia_cmd()) --code-coverage=none --startup-file=no --threads=1
+           --project=$(Base.active_project()) -e $script`
+    err = Pipe()
+    proc = run(pipeline(cmd; stdout, stderr=err); wait=false)
+    close(err.in)
+    output = @async read(err, String)
+    timedwait(() -> !process_running(proc), 300) === :ok || kill(proc, Base.SIGKILL)
+    @test success(proc)
+    output = fetch(output)
+    @test occursin("logging during compilation", output)
+    success(proc) || println(output)
+end
+
 @testset "target machine before compiling" begin
     # LLVM's targets are registered when GPUCompiler is loaded. Julia only registers the
     # native one, so check another.
