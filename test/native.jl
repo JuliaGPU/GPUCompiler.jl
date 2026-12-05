@@ -8,6 +8,12 @@ import InteractiveUtils
 
     @test only(GPUCompiler.code_lowered(job)) isa Core.CodeInfo
 
+    gen_mod = @eval module $(gensym())
+        @generated g(x::Int) = :(x + 1)
+    end
+    gen_job, _ = Native.create_job(gen_mod.g, (Int,))
+    @test only(GPUCompiler.code_lowered(gen_job)) isa Core.CodeInfo
+
     ci, rt = only(GPUCompiler.code_typed(job))
     @test rt === Int
 
