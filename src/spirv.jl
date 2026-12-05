@@ -68,6 +68,13 @@ Base.@kwdef struct SPIRVCompilerTarget <: AbstractCompilerTarget
     # `supports_bfloat16`, and SPV_INTEL_bfloat16_arithmetic in `extensions`). otherwise,
     # these are performed on `float` (see `widen_bfloat16!`).
     supports_bfloat16_arithmetic::Bool = false
+    # whether the consumer accepts pointers to generic memory (the GenericPointer capability
+    # and the Generic storage class), as OpenCL 2.x devices and OpenCL 3.0 devices with
+    # `CL_DEVICE_GENERIC_ADDRESS_SPACE_SUPPORT` do, and Level Zero requires. Julia's
+    # references, which can point to any memory, then become generic pointers instead of
+    # pointers to private memory. Ignored with typed pointers (Julia 1.11 and earlier), and
+    # without optimization.
+    supports_generic_pointers::Bool = false
 
     backend::Symbol = isavailable(SPIRV_LLVM_Backend_jll) ? :llvm : :khronos
 
@@ -170,6 +177,118 @@ isintrinsic(@nospecialize(job::CompilerJob{SPIRVCompilerTarget}), fn::String) =
 # translator does not support
 optimization_options(@nospecialize(target::SPIRVCompilerTarget)) = (; switch_to_lookup=false)
 
+## generic pointers
+#
+# Address space 0 is the Function storage class, i.e., private memory. Julia passes aggregates
+# by reference to functions that aren't inlined, and such a reference can point to the stack,
+# a kernel argument, or global memory. With
+# `supports_generic_pointers`, Julia's references are therefore lowered to the Generic storage
+# class (address space 4), as Clang does for OpenCL C 2.0 and SYCL, while allocas, `sret`
+# slots and `byval` arguments stay in private memory, and are cast to Generic where they are
+# used as a reference. `InferAddressSpaces` then resolves accesses through pointers whose
+# origin is known within a function, so that mostly pointers that cross a call, or memory,
+# remain generic. A `Ptr` stays a private pointer, as before.
+
+# whether Julia's references are generic pointers
+generic_references(@nospecialize(job::CompilerJob{SPIRVCompilerTarget})) =
+    job.config.target.supports_generic_pointers && job.config.optimize &&
+    !supports_typed_pointers(context())
+
+julia_reference_addrspace(@nospecialize(job::CompilerJob{SPIRVCompilerTarget})) =
+    generic_references(job) ? 4 : 0
+
+# Where the generic pointer `val` can point: a set of `:private` (the Function storage class,
+# e.g. an alloca or a `Ptr`), `:other` (another storage class) and `:unknown`. Pointers are
+# followed through casts, GEPs, phis and selects, and an argument of a function that is only
+# called directly through the operands its callers pass.
+function pointer_origins(val::LLVM.Value)
+    origins = Set{Symbol}()
+    seen = Set{LLVM.Value}()
+    worklist = LLVM.Value[val]
+    while !isempty(worklist)
+        val = pop!(worklist)
+        val in seen && continue
+        push!(seen, val)
+        as = LLVM.addrspace(LLVM.value_type(val))
+        if as != 4
+            push!(origins, as == 0 ? :private : :other)
+        elseif val isa Union{LLVM.GetElementPtrInst,LLVM.BitCastInst,LLVM.AddrSpaceCastInst} ||
+               (val isa LLVM.ConstantExpr &&
+                LLVM.opcode(val) in (LLVM.API.LLVMGetElementPtr, LLVM.API.LLVMBitCast,
+                                     LLVM.API.LLVMAddrSpaceCast))
+            push!(worklist, LLVM.operands(val)[1])
+        elseif val isa LLVM.PHIInst
+            append!(worklist, first.(LLVM.incoming(val)))
+        elseif val isa LLVM.SelectInst
+            append!(worklist, LLVM.operands(val)[2:3])
+        elseif val isa Union{LLVM.PointerNull,LLVM.UndefValue,LLVM.PoisonValue}
+            continue
+        elseif val isa LLVM.Argument
+            f = LLVM.parent(val)
+            i = findfirst(==(val), collect(f.parameters))
+            callers = LLVM.Instruction[]
+            known = LLVM.linkage(f) in (LLVM.API.LLVMInternalLinkage,
+                                        LLVM.API.LLVMPrivateLinkage)
+            for use in LLVM.uses(f)
+                call = use.user
+                if call isa LLVM.CallBase && LLVM.called_operand(call) == f
+                    push!(callers, call)
+                else
+                    known = false
+                end
+            end
+            if known
+                append!(worklist, LLVM.Value[LLVM.arguments(call)[i] for call in callers])
+            else
+                push!(origins, :unknown)
+            end
+        else
+            push!(origins, :unknown)
+        end
+    end
+    return origins
+end
+
+# the conversions of pointers to private memory (e.g. of a reference to a `Ptr`) in `mod` of
+# pointers that may not point there, which would be undefined
+function check_generic_to_private_casts(@nospecialize(job::CompilerJob), mod::LLVM.Module)
+    errors = IRError[]
+    seen = Set{LLVM.Value}()
+    for f in mod.functions, bb in f.blocks, inst in bb.instructions
+        check_generic_to_private_casts!(errors, seen, inst, inst)
+        for op in LLVM.operands(inst)
+            check_generic_to_private_casts!(errors, seen, inst, op)
+        end
+    end
+    for gv in mod.globals
+        init = LLVM.initializer(gv)
+        init === nothing || check_generic_to_private_casts!(errors, seen, gv, init)
+    end
+    return errors
+end
+
+# check `val`, an instruction or constant used by `user`, and the constants it contains
+function check_generic_to_private_casts!(errors::Vector, seen::Set{LLVM.Value},
+                                         user::LLVM.Value, val::LLVM.Value)
+    val isa Union{LLVM.ConstantExpr,LLVM.ConstantAggregate,LLVM.AddrSpaceCastInst} || return
+    val in seen && return
+    push!(seen, val)
+    if val isa Union{LLVM.ConstantExpr,LLVM.ConstantAggregate}
+        for op in LLVM.operands(val)
+            check_generic_to_private_casts!(errors, seen, user, op)
+        end
+    end
+    val isa LLVM.ConstantAggregate && return
+    LLVM.opcode(val) == LLVM.API.LLVMAddrSpaceCast || return
+    # (LLVM folds a chain of constant casts, e.g. from global memory, to one cast)
+    LLVM.addrspace(LLVM.value_type(val)) == 0 || return
+    pointer_origins(LLVM.operands(val)[1]) ⊆ (:private,) && return
+    bt = user isa LLVM.Instruction ? backtrace(user) : StackTraces.StackTrace()
+    push!(errors, ("conversion of a reference that may not point to private memory to a pointer to private memory (e.g. a `Ptr`)",
+                   bt, string(user)))
+    return
+end
+
 function finish_module!(job::CompilerJob{SPIRVCompilerTarget}, mod::LLVM.Module,
                         entry::LLVM.Function)
     # update calling convention
@@ -228,6 +347,10 @@ function validate_ir(job::CompilerJob{SPIRVCompilerTarget}, mod::LLVM.Module)
         end
     end
 
+    if generic_references(job)
+        append!(errors, check_generic_to_private_casts(job, mod))
+    end
+
     # atomics that `lower_atomics!` cannot lower, and `bfloat` operations that
     # `widen_bfloat16!` cannot widen
     for f in mod.functions, bb in f.blocks, inst in bb.instructions
@@ -263,6 +386,19 @@ function finish_ir!(job::CompilerJob{SPIRVCompilerTarget}, mod::LLVM.Module,
         demote_boxed_constants!(job, mod)
     else
         fold_dead_box_references!(job, mod)
+    end
+
+    # resolve the generic pointers that optimization (e.g. inlining) made resolvable,
+    # before selecting instructions for the memory they access
+    if generic_references(job)
+        infer_address_spaces!(mod, 4)
+
+        # `validate_ir` rejects invalid conversions to private memory, but validation can be
+        # disabled, while they would be miscompiled
+        if !job.config.validate
+            errors = check_generic_to_private_casts(job, mod)
+            isempty(errors) || throw(InvalidIRError(job, errors))
+        end
     end
 
     # SPIR-V cannot express atomic loads and stores of pointers, which is what Julia's
@@ -670,6 +806,11 @@ function spirv_atomic_action(@nospecialize(job::CompilerJob{SPIRVCompilerTarget}
     end
 
     is_thread_private(inst.pointer_operand) && return :demote
+    # a generic atomic operation on private memory is undefined, so demote one known to point
+    # there, and reject one that may
+    generic = generic_references(job) && inst.pointer_operand.value_type.addrspace == 4
+    origins = generic ? pointer_origins(inst.pointer_operand) : nothing
+    generic && origins ⊆ (:private,) && return :demote
 
     # (SPIR-V only has volatile atomics with the Vulkan memory model)
     inst.volatile && return "volatile atomic operation"
@@ -677,6 +818,9 @@ function spirv_atomic_action(@nospecialize(job::CompilerJob{SPIRVCompilerTarget}
     as = inst.pointer_operand.value_type.addrspace
     if !(as in (1, 3, 4))
         return "atomic operation in address space $as (SPIR-V only supports atomics on global, local and generic memory)"
+    end
+    if generic && :private in origins
+        return "atomic operation on a reference that may point to private memory"
     end
 
     if spirv_syncscope(inst.syncscope.name) === nothing
