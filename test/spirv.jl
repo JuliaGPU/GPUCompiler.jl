@@ -83,6 +83,201 @@ end
     end
 end
 
+@testset "generic pointers" begin
+    mod = @eval module $(gensym())
+        # (without bounds checks, which would get the function inlined)
+        @noinline child(t, i) = t[1] * Float32(i) + t[64]
+        function kernel(out::Core.LLVMPtr{Float32,1}, t::NTuple{64,Float32}, i::Int)
+            local_t = ntuple(j -> Float32(i + j), Val(64))
+            unsafe_store!(out, child(t, i) + child(local_t, i))
+            return
+        end
+    end
+    tt = Tuple{Core.LLVMPtr{Float32,1},NTuple{64,Float32},Int}
+
+    if opaque_ptrs
+        # references become generic pointers. the kernel's `byval` argument and its stack
+        # slots stay in private memory, cast to generic where passed by reference.
+        @test @filecheck begin
+            @check_label "define internal fastcc float @{{(julia|j)_child_[0-9]+}}"
+            @check_same "(ptr addrspace(4)"
+            @check "load float, ptr addrspace(4)"
+            @check_label "define spir_kernel void @_Z6kernel"
+            @check_same "ptr byval"
+            @check "addrspacecast ptr {{%.*}} to ptr addrspace(4)"
+            @check "alloca"
+            @check "addrspacecast ptr {{%.*}} to ptr addrspace(4)"
+            SPIRV.code_llvm(mod.kernel, tt; backend, kernel=true, dump_module=true,
+                            supports_generic_pointers=true)
+        end
+        asm, _ = SPIRV.code_execution(mod.kernel, tt; backend, supports_generic_pointers=true)
+        @test occursin("OpCapability GenericPointer", asm)
+        @test occursin(r"OpTypePointer Generic", asm)
+        @test occursin(r"OpFunctionParameter %_ptr_Function", asm)
+    end
+
+    # otherwise, or with typed pointers, references are pointers to private memory
+    @test @filecheck begin
+        @check_label "define spir_kernel void @_Z6kernel"
+        @check_not "addrspace(4)"
+        SPIRV.code_llvm(mod.kernel, tt; backend, kernel=true, dump_module=true,
+                        supports_generic_pointers=typed_ptrs)
+    end
+    asm, _ = SPIRV.code_execution(mod.kernel, tt; backend, supports_generic_pointers=typed_ptrs)
+    @test !occursin("GenericPointer", asm)
+
+    # as without optimization, when they remain in Julia's address spaces
+    @test @filecheck begin
+        @check_label "define spir_kernel void @_Z6kernel"
+        @check_not "addrspace(4)"
+        SPIRV.code_llvm(mod.kernel, tt; backend, kernel=true, dump_module=true,
+                        optimize=false, supports_generic_pointers=true)
+    end
+
+    if opaque_ptrs
+        job = SPIRV.create_job(identity, Tuple{Int}; backend, kernel=true,
+                               supports_generic_pointers=true)[1]
+        datalayout = GPUCompiler.llvm_datalayout(job.config.target)
+
+        # converting a reference to a private pointer is only valid if it points there.
+        # what it points to is followed through casts, selects, and the callers of functions
+        # that are only called directly.
+        errors(body) = LLVM.Context(; opaque_pointers=true) do ctx
+            mod = parse(LLVM.Module, """
+                target datalayout = "$datalayout"
+                @global = addrspace(1) global i64 0
+                define void @f(ptr addrspace(4) %ref, ptr byval(i64) %copy,
+                               ptr addrspace(1) byval(i64) %device, i1 %c) {
+                  %stack = alloca i64
+                $body
+                  ret void
+                }
+                define internal void @callee(ptr addrspace(4) %x) {
+                  %r = addrspacecast ptr addrspace(4) %x to ptr
+                  store i8 0, ptr %r
+                  atomicrmw add ptr addrspace(4) %x, i32 1 monotonic
+                  ret void
+                }""")
+            map(first, GPUCompiler.validate_ir(job, mod))
+        end
+        ref_error = "may not point to private memory"
+        @test isempty(errors("""
+            %p = addrspacecast ptr %stack to ptr addrspace(4)
+            %q = getelementptr i8, ptr addrspace(4) %p, i64 4
+            %r = addrspacecast ptr addrspace(4) %q to ptr
+            store i8 0, ptr %r"""))
+        @test isempty(errors("""
+            %p = addrspacecast ptr %stack to ptr addrspace(4)
+            %c2 = addrspacecast ptr %copy to ptr addrspace(4)
+            %s = select i1 %c, ptr addrspace(4) %p, ptr addrspace(4) %c2
+            %r = addrspacecast ptr addrspace(4) %s to ptr
+            store i8 0, ptr %r"""))
+        @test isempty(errors("""
+            %p = addrspacecast ptr %stack to ptr addrspace(4)
+            call void @callee(ptr addrspace(4) %p)"""))
+        @test only(errors("""
+            %r = addrspacecast ptr addrspace(4) %ref to ptr
+            store i8 0, ptr %r""")) |> contains(ref_error)
+        @test only(errors("""
+            %p = addrspacecast ptr %stack to ptr addrspace(4)
+            %s = select i1 %c, ptr addrspace(4) %p, ptr addrspace(4) %ref
+            %r = addrspacecast ptr addrspace(4) %s to ptr
+            store i8 0, ptr %r""")) |> contains(ref_error)
+        # (a `byval` argument in global memory isn't private)
+        @test only(errors("""
+            %p = addrspacecast ptr addrspace(1) %device to ptr addrspace(4)
+            %r = addrspacecast ptr addrspace(4) %p to ptr
+            store i8 0, ptr %r""")) |> contains(ref_error)
+        # (also in a constant expression)
+        @test only(errors("""
+            store i8 0, ptr getelementptr (i8, ptr addrspacecast (ptr addrspace(4) addrspacecast (ptr addrspace(1) @global to ptr addrspace(4)) to ptr), i64 1)""")) |>
+              contains(ref_error)
+        @test only(LLVM.Context(; opaque_pointers=true) do ctx
+            mod = parse(LLVM.Module, """
+                target datalayout = "$datalayout"
+                @x = addrspace(1) global i64 0
+                @s = global { ptr, i32 } { ptr addrspacecast (ptr addrspace(1) @x to ptr), i32 0 }""")
+            map(first, GPUCompiler.validate_ir(job, mod))
+        end) |> contains(ref_error)
+        # an atomic operation on a reference that may point to private memory is undefined
+        # (one known to point there is a plain access)
+        @test only(errors("""
+            %p = addrspacecast ptr %stack to ptr addrspace(4)
+            %g = addrspacecast ptr addrspace(1) @global to ptr addrspace(4)
+            %s = select i1 %c, ptr addrspace(4) %p, ptr addrspace(4) %g
+            atomicrmw add ptr addrspace(4) %s, i32 1 monotonic""")) |>
+              contains("atomic operation on a reference that may point to private memory")
+        @test isempty(errors("""
+            %g = addrspacecast ptr addrspace(1) @global to ptr addrspace(4)
+            atomicrmw add ptr addrspace(4) %g, i32 1 monotonic"""))
+        # (as in OpenCL C, a generic pointer of unknown origin is assumed not to)
+        @test isempty(errors("""
+            atomicrmw add ptr addrspace(4) %ref, i32 1 monotonic"""))
+        @test errors("""
+            %g = addrspacecast ptr addrspace(1) @global to ptr addrspace(4)
+            call void @callee(ptr addrspace(4) %g)""") ==
+              ["conversion of a reference that may not point to private memory to a pointer to private memory (e.g. a `Ptr`)"]
+
+        # what the remapping changes besides instructions
+        @test @filecheck begin
+            @check "@g = global ptr addrspace(4) addrspacecast (ptr addrspace(1) @x to ptr addrspace(4))"
+            @check "declare void @ext(ptr addrspace(4) byval({ ptr addrspace(4) }))"
+            @check "declare void @ext2(ptr byval({ ptr addrspace(4) }))"
+            @check_label "define void @f(ptr addrspace(4) nonnull %a, ptr %b) !dbg"
+            @check "call void @llvm.memcpy.p4.p0.i64(ptr addrspace(4) %a"
+            @check_not "addrspacecast"
+            @check "call void @ext(ptr addrspace(4) byval({ ptr addrspace(4) }) %a)"
+            @check "call void @g2(ptr byval({ ptr addrspace(4) }) %b)"
+            @check_label "define spir_kernel void @k(ptr byval([2 x i64]) %p)"
+            @check_next "addrspacecast ptr %p to ptr addrspace(4)"
+            @check_next "alloca"
+            LLVM.Context(; opaque_pointers=true) do ctx
+                mod = parse(LLVM.Module, """
+                    target datalayout = "$datalayout"
+                    @x = addrspace(1) global i64 0
+                    @g = global ptr addrspace(11) addrspacecast (ptr addrspace(10) addrspacecast (ptr addrspace(1) @x to ptr addrspace(10)) to ptr addrspace(11))
+                    @llvm.used = appending global [1 x ptr] [ptr @f], section "llvm.metadata"
+
+                    declare void @ext(ptr addrspace(11) byval({ ptr addrspace(10) }))
+                    declare void @ext2(ptr byval({ ptr addrspace(10) }))
+                    declare void @llvm.memcpy.p11.p0.i64(ptr addrspace(11), ptr, i64, i1 immarg)
+
+                    define void @g2(ptr byval({ ptr addrspace(10) }) %p) {
+                      ret void
+                    }
+
+                    define void @f(ptr addrspace(11) nonnull %a, ptr %b) !dbg !2 {
+                      call void @llvm.memcpy.p11.p0.i64(ptr addrspace(11) %a, ptr %b, i64 8, i1 false), !dbg !4
+                      %c = addrspacecast ptr addrspace(11) %a to ptr addrspace(10)
+                      %d = addrspacecast ptr addrspace(10) %c to ptr addrspace(11)
+                      call void @ext(ptr addrspace(11) byval({ ptr addrspace(10) }) %d)
+                      call void @g2(ptr byval({ ptr addrspace(10) }) %b)
+                      call void @ext2(ptr byval({ ptr addrspace(10) }) %b)
+                      ret void, !dbg !4
+                    }
+
+                    define spir_kernel void @k(ptr addrspace(11) byval([2 x i64]) %p) {
+                      %s = alloca i64
+                      call void @f(ptr addrspace(11) %p, ptr %s)
+                      ret void
+                    }
+
+                    !llvm.dbg.cu = !{!0}
+                    !llvm.module.flags = !{!5}
+                    !0 = distinct !DICompileUnit(language: DW_LANG_Julia, file: !1, emissionKind: FullDebug)
+                    !1 = !DIFile(filename: "a.jl", directory: ".")
+                    !2 = distinct !DISubprogram(name: "f", scope: !1, file: !1, type: !3, unit: !0, spFlags: DISPFlagDefinition)
+                    !3 = !DISubroutineType(types: !{})
+                    !4 = !DILocation(line: 1, scope: !2)
+                    !5 = !{i32 2, !"Debug Info Version", i32 3}""")
+                GPUCompiler.remap_julia_addrspaces!(mod, 4)
+                LLVM.verify(mod)
+                string(mod)
+            end
+        end
+    end
+end
+
 @testset "exception strings" begin
     # the exception name and backtrace strings are globals in the cross-workgroup address
     # space, so the reporting runtime should accept them there without a cast.
