@@ -177,6 +177,17 @@ isintrinsic(@nospecialize(job::CompilerJob{SPIRVCompilerTarget}), fn::String) =
 # translator does not support
 optimization_options(@nospecialize(target::SPIRVCompilerTarget)) = (; switch_to_lookup=false)
 
+# CrossWorkgroup.
+param_spill_address_space(@nospecialize(job::CompilerJob{SPIRVCompilerTarget})) = 1
+
+# with generic references, a spilled argument can be passed by reference to a function that
+# isn't inlined, rather than copied to the stack first. a `Ptr` (address space 0) is a
+# Function (private) pointer, which a global pointer can't be cast to, and without generic
+# references so are Julia's references.
+param_spill_generic_casts(@nospecialize(job::CompilerJob{SPIRVCompilerTarget}), as::Int) =
+    generic_references(job) && as in julia_reference_addrspaces
+
+
 ## generic pointers
 #
 # Address space 0 is the Function storage class, i.e., private memory. Julia passes aggregates

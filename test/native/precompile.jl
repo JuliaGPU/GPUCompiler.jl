@@ -33,7 +33,7 @@ precompile_test_harness("Inference caching") do load_path
         end
 
         mutable struct Results
-            artifact::Union{Nothing,String}
+            artifact::Any
             Results() = new(nothing)
         end
 
@@ -45,6 +45,24 @@ precompile_test_harness("Inference caching") do load_path
             job, _ = NativeCompiler.Native.create_job(persistent_kernel, (Int,); relocations=:patch)
             precompile(job)
             NativeCompiler.GPUCompiler.cached_results(Results, job).artifact = "persistent"
+        end
+
+        # A plan for passing arguments through memory is kept with those results, for each
+        # budget separately.
+        function spill_kernel(t::NTuple{64,Float32}, i::Int, out::Ptr{Float32})
+            unsafe_store!(out, @inbounds t[i])
+            return
+        end
+        for budget in (64, 300)
+            job, _ = NativeCompiler.Native.create_job(
+                spill_kernel, (NTuple{64,Float32}, Int, Ptr{Float32});
+                relocations=:patch, kernel=true, jlruntime=false, validate=false,
+                kernel_param_budget=budget)
+            NativeCompiler.GPUCompiler.JuliaContext() do ctx
+                _, meta = NativeCompiler.GPUCompiler.compile(:llvm, job)
+                NativeCompiler.GPUCompiler.cached_results(Results, job).artifact =
+                    meta.param_spill
+            end
         end
 
         # Default back-ends use the session-local store.
@@ -118,6 +136,21 @@ precompile_test_harness("Inference caching") do load_path
             @test persistent_res.artifact == "persistent"
         else
             @test persistent_res.artifact === nothing
+        end
+
+        for budget in (64, 300)
+            spill_job, _ = NativeCompiler.Native.create_job(
+                NativeBackend.spill_kernel, (NTuple{64,Float32}, Int, Ptr{Float32});
+                relocations=:patch, kernel=true, jlruntime=false, validate=false,
+                kernel_param_budget=budget)
+            spill_res = GPUCompiler.cached_results(NativeBackend.Results, spill_job)
+            @test spill_res !== nothing
+            if GPUCompiler.supports_relocatable_ir()
+                spilled = budget == 64 ? [GPUCompiler.SpilledParam(2, 256, 4, false)] :
+                                         GPUCompiler.SpilledParam[]
+                @test spill_res.artifact == GPUCompiler.ParamSpillPlan(
+                    spilled, budget == 64 ? 24 : 272)
+            end
         end
 
         session_job, _ = NativeCompiler.Native.create_job(NativeBackend.session_kernel, (Int,))
