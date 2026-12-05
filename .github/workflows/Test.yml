@@ -93,3 +93,38 @@ jobs:
           token: ${{ secrets.CODECOV_TOKEN }}
           fail_ci_if_error: false
           files: lcov.info
+
+  # builds of Julia and LLVM with assertions enabled, which catch invalid IR and misuse of
+  # Julia's internals that release builds silently accept
+  assert_test:
+    name: Julia ${{ matrix.version }} (assert) - Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # Julia publishes assert builds of nightlies only, and not for release-1.12
+        version: ['1.13', 'nightly']
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Julia
+        uses: julia-actions/install-juliaup@v3
+        with:
+          channel: ${{ matrix.version == 'nightly' && 'nightly' || format('{0}-nightly', matrix.version) }}+assert
+
+      - name: Set-up cache
+        uses: julia-actions/cache@v3
+
+      # without a driver, CUDA_Compiler_jll selects no toolkit; libNVVM works without one
+      - name: Select a CUDA toolkit
+        run: |
+          for dir in . test; do
+            echo -e '[CUDA_Compiler_jll]\nversion = "13.5"' >$dir/LocalPreferences.toml
+          done
+
+      - name: Run tests
+        uses: julia-actions/julia-runtest@v1
+        with:
+          # not uploaded, and it would recompile the package instead of using its precompiled code
+          coverage: false
