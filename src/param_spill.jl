@@ -178,7 +178,8 @@ end
     ParamBudgetError
 
 The arguments of a kernel don't fit its `kernel_param_budget` (`err.budget` bytes), even
-when passing the ones that can be through memory as `err.plan` describes.
+when passing the largest ones that can be through memory as `err.plan` describes. (Arguments
+are chosen largest first, which doesn't find every layout that fits when they need padding.)
 """
 struct ParamBudgetError <: Exception
     budget::Int
