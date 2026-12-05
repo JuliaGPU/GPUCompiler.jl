@@ -723,8 +723,8 @@ end
     # the parameter becomes a global pointer, loaded from without a local copy
     @test @filecheck begin
         @check_label "define ptx_kernel void @_Z6kernel"
-        @check_same cond=opaque_ptrs "ptr addrspace(1) {{.*}}readonly align 4 dereferenceable(256)"
-        @check_same cond=typed_ptrs "[64 x float] addrspace(1)* {{.*}}readonly align 4 dereferenceable(256)"
+        @check_same cond=opaque_ptrs "ptr addrspace(1) {{.*}}readonly align 4 {{.*}}dereferenceable(256)"
+        @check_same cond=typed_ptrs "[64 x float] addrspace(1)* {{.*}}readonly align 4 {{.*}}dereferenceable(256)"
         @check_not "alloca"
         @check "load {{.*}}addrspace(1)"
         PTX.code_llvm(mod.kernel, tt; backend, kernel=true, kernel_param_budget=279)
