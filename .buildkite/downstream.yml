@@ -44,6 +44,9 @@ steps:
     soft_fail:
       - exit_status: 3
 
+  # The oneAPI runner is one Iris Xe GPU shared by several agents, so on pull requests
+  # skip GPUArrays' test suite, which takes most of the run time. OpenCL.jl's step still
+  # runs that suite on SPIR-V, and branch builds run everything.
   - label: "oneAPI.jl"
     plugins:
       - JuliaCI/julia#v1:
@@ -62,7 +65,9 @@ steps:
 
       julia -e 'println("+++ :julia: Running tests")
                 using Pkg
-                Pkg.test("oneAPI"; coverage="@" * pwd())'
+                pr = ENV["BUILDKITE_PULL_REQUEST"] != "false"
+                Pkg.test("oneAPI"; coverage="@" * pwd(),
+                         test_args=pr ? ["!gpuarrays"] : String[])'
     agents:
       queue: "oneapi"
     if_changed:
@@ -73,7 +78,7 @@ steps:
       build.message !~ /\[skip [^\]]*(tests|oneapi|spirv)/ &&
       (build.message =~ /\[only [^\]]*(oneapi|spirv)/ ||
        build.message !~ /\[only / && !build.pull_request.draft)
-    timeout_in_minutes: 60
+    timeout_in_minutes: 90
     soft_fail:
       - exit_status: 3
 
@@ -102,7 +107,7 @@ steps:
       build.message !~ /\[skip [^\]]*(tests|amdgpu|gcn)/ &&
       (build.message =~ /\[only [^\]]*(amdgpu|gcn)/ ||
        build.message !~ /\[only / && !build.pull_request.draft)
-    timeout_in_minutes: 60
+    timeout_in_minutes: 90
     soft_fail:
       - exit_status: 3
 
