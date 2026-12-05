@@ -37,6 +37,8 @@ dedicated hardware, of which there is little, so they are skipped where possible
   changes that only touch tests, documentation or GitHub workflows test none.
 - Draft pull requests do not test any back-end, unless asked to by name (see below).
 - Pushes to `main`, and tags, test all back-ends.
+- On pull requests, oneAPI.jl's tests skip GPUArrays' test suite, which OpenCL.jl's tests also
+  run on SPIR-V. Pushes to `main`, and tags, run it on oneAPI.jl as well.
 
 This selection can be overridden by adding one of the following tags to the message of the
 last commit of a pull request:
