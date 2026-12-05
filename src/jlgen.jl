@@ -298,6 +298,8 @@ end
     opt_params::CC.OptimizationParams
 
     always_inline::Bool
+    # methods inlined as if `always_inline` were set (see `always_inline_methods`)
+    always_inline_methods::Tuple{Vararg{Method}}
 
     # passes to run over the optimized Julia IR (see `julia_ir_passes`)
     julia_ir_passes::Tuple
@@ -310,11 +312,12 @@ function GPUInterpreter(world::UInt=Base.get_world_counter();
                         inf_params::CC.InferenceParams,
                         opt_params::CC.OptimizationParams,
                         always_inline::Bool=false,
+                        always_inline_methods::Tuple{Vararg{Method}}=(),
                         julia_ir_passes::Tuple=())
     @assert world <= Base.get_world_counter()
     return GPUInterpreter{typeof(method_table_view)}(
         world, method_table_view, owner, INFERENCE_CACHE_TYPE(),
-        inf_params, opt_params, always_inline, julia_ir_passes)
+        inf_params, opt_params, always_inline, always_inline_methods, julia_ir_passes)
 end
 
 function GPUInterpreter(interp::GPUInterpreter;
@@ -325,10 +328,11 @@ function GPUInterpreter(interp::GPUInterpreter;
                         inf_params::CC.InferenceParams=interp.inf_params,
                         opt_params::CC.OptimizationParams=interp.opt_params,
                         always_inline::Bool=interp.always_inline,
+                        always_inline_methods::Tuple{Vararg{Method}}=interp.always_inline_methods,
                         julia_ir_passes::Tuple=interp.julia_ir_passes)
     return GPUInterpreter{typeof(method_table_view)}(
         world, method_table_view, owner, inf_cache,
-        inf_params, opt_params, always_inline, julia_ir_passes)
+        inf_params, opt_params, always_inline, always_inline_methods, julia_ir_passes)
 end
 
 CC.cache_owner(interp::GPUInterpreter) = interp.owner
@@ -341,11 +345,12 @@ function GPUInterpreter(world::UInt=Base.get_world_counter();
                         inf_params::CC.InferenceParams,
                         opt_params::CC.OptimizationParams,
                         always_inline::Bool=false,
+                        always_inline_methods::Tuple{Vararg{Method}}=(),
                         julia_ir_passes::Tuple=())
     @assert world <= Base.get_world_counter()
     return GPUInterpreter{typeof(method_table_view)}(
         world, method_table_view, code_cache, Vector{CC.InferenceResult}(),
-        inf_params, opt_params, always_inline, julia_ir_passes)
+        inf_params, opt_params, always_inline, always_inline_methods, julia_ir_passes)
 end
 
 function GPUInterpreter(interp::GPUInterpreter;
@@ -356,10 +361,11 @@ function GPUInterpreter(interp::GPUInterpreter;
                         inf_params::CC.InferenceParams=interp.inf_params,
                         opt_params::CC.OptimizationParams=interp.opt_params,
                         always_inline::Bool=interp.always_inline,
+                        always_inline_methods::Tuple{Vararg{Method}}=interp.always_inline_methods,
                         julia_ir_passes::Tuple=interp.julia_ir_passes)
     return GPUInterpreter{typeof(method_table_view)}(
         world, method_table_view, code_cache, inf_cache,
-        inf_params, opt_params, always_inline, julia_ir_passes)
+        inf_params, opt_params, always_inline, always_inline_methods, julia_ir_passes)
 end
 
 CC.code_cache(interp::GPUInterpreter) = WorldView(interp.code_cache, interp.world)
@@ -429,12 +435,13 @@ function CC.concrete_eval_eligible(interp::GPUInterpreter,
 end
 
 # Costs saturate at `MAX_INLINE_COST`, so raising the threshold cannot implement
-# `always_inline`. Mark eligible sources cheap instead. Unlike #795's source-policy
-# override, this preserves call-site guards and constant propagation (#797).
+# `always_inline` or `always_inline_methods`. Mark eligible sources cheap instead. Unlike
+# #795's source-policy override, this preserves call-site guards and constant propagation
+# (#797).
 function force_inlineable(interp::GPUInterpreter, mi::MethodInstance,
                           declared_inline::Bool, declared_noinline::Bool,
                           @nospecialize(rt))
-    interp.always_inline || return false
+    (interp.always_inline || mi.def in interp.always_inline_methods) || return false
     declared_noinline && return false
     isa(mi.def, Method) || return false
     sig = Base.unwrap_unionall(mi.specTypes)
