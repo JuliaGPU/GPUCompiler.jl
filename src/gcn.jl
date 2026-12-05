@@ -319,7 +319,8 @@ end
 # atomics, which only fail when loading the code object, some atomics abort instruction
 # selection, and the errors it does report don't point at the Julia code.
 # Validation runs after `lower_syncscopes!`, so the scopes are the ones AMDGPU knows.
-function validate_ir(job::CompilerJob{GCNCompilerTarget}, mod::LLVM.Module)
+function validate_ir(job::CompilerJob{GCNCompilerTarget}, mod::LLVM.Module,
+                     callers=IRCallers())
     errors = IRError[]
     dl = mod.datalayout
     for f in mod.functions, bb in f.blocks, inst in bb.instructions
@@ -330,7 +331,9 @@ function validate_ir(job::CompilerJob{GCNCompilerTarget}, mod::LLVM.Module)
         else
             nothing
         end
-        reason === nothing || push!(errors, (reason, backtrace(inst), string(inst)))
+        reason === nothing && continue
+        push!(errors, (reason, backtrace(inst), string(inst)))
+        record_callers!(callers, errors[end], inst)
     end
     return errors
 end
