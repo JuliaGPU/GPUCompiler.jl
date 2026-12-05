@@ -7,19 +7,25 @@ function method_instances(@nospecialize(tt::Type), world::UInt=Base.get_world_co
     return map(Core.Compiler.specialize_method, method_matches(tt; world))
 end
 
-function code_lowered_by_type(@nospecialize(tt); generated::Bool=true, debuginfo::Symbol=:default)
+function code_lowered_by_type(@nospecialize(tt); generated::Bool=true, debuginfo::Symbol=:default,
+                              world::UInt=Base.get_world_counter())
 
     debuginfo = Base.IRShow.debuginfo(debuginfo)
     if debuginfo !== :source && debuginfo !== :none
         throw(ArgumentError("'debuginfo' must be either :source or :none"))
     end
-    return map(method_instances(tt)) do m
+    return map(method_instances(tt, world)) do m
         if generated && hasgenerator(m)
             if Base.may_invoke_generator(m)
-                return ccall(:jl_code_for_staged, Any, (Any,), m)::CodeInfo
+                @static if VERSION >= v"1.12.0-DEV.435"
+                    return ccall(:jl_code_for_staged, Ref{CodeInfo}, (Any, UInt, Ptr{Cvoid}),
+                                 m, world, C_NULL)
+                else
+                    return ccall(:jl_code_for_staged, Any, (Any, UInt), m, world)::CodeInfo
+                end
             else
                 error("Could not expand generator for `@generated` method ", m, ". ",
-                      "This can happen if the provided argument types (", t, ") are ",
+                      "This can happen if the provided argument types (", tt, ") are ",
                       "not leaf types, but the `generated` argument is `true`.")
             end
         end
