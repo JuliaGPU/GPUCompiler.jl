@@ -701,6 +701,17 @@ of device intrinsics, should return all of them here rather than override
 [`method_table_view`](@ref). GPUCompiler then adds [`SHARED_METHOD_TABLE`](@ref) at the
 bottom of the stack.
 
+The tables also hold the job's binding overlays, declared with
+`GPUToolbox.Overlays.@binding_overlay`: host globals that read as a constant in the code
+that is compiled for the job, such as `Base.stdout` as the device's output stream. They are
+looked up like method overlays, and declaring, replacing or deleting one invalidates the
+code that depends on it. See the macro's documentation for which bindings and reads this
+applies to, and what isn't tracked.
+
+!!! warning
+
+    Binding overlays are experimental. Their semantics may change in a minor release.
+
 Like `method_table`, this may only depend on the job's `target` and `params` (see
 [`cache_owner`](@ref)).
 """
