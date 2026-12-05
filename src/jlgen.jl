@@ -64,6 +64,7 @@ MethodError(ft, tt, world=typemax(UInt)) = Base.MethodError(ft, tt, world)
 
 """
     methodinstance(ft::Type, tt::Type, [world::UInt])
+    methodinstance(ft::Type, tt::Type, view::Core.Compiler.MethodTableView)
 
 Look up the method instance that corresponds to invoking the function with type `ft` with
 argument typed `tt`. If the `world` argument is specified, the look-up is static and will
@@ -71,30 +72,44 @@ always return the same result. If the `world` argument is not specified, the loo
 dynamic and the returned method instance will depende on the current world age. If no method
 is found, a `MethodError` is thrown.
 
-This function is highly optimized, and results do not need to be cached additionally.
+With a `view`, methods are looked up through it, in its world, like inference does for the
+calls in code that is compiled with it (see [`method_table_view`](@ref)). That finds an
+overlay method for the function, where the other forms only know Base's method table.
+
+The forms without a view are highly optimized, and results do not need to be cached
+additionally. Looking up through a view is slower, as it searches every table, and belongs
+where a launch is not already cached (see [`cached_lookup`](@ref)).
 
 Only use this function with concrete signatures, i.e., using the types of values you would
-pass at run time. For non-concrete signatures, use `generic_methodinstance` instead.
+pass at run time. For non-concrete signatures, use `generic_methodinstance` instead. That
+selects the single method that covers the whole signature, as `invoke` does, where a call
+with such argument types could dispatch to several.
 """
 methodinstance
 
 function generic_methodinstance(@nospecialize(ft::Type), @nospecialize(tt::Type),
                                 world::Integer=tls_world_age();
                                 method_table_view::Union{Nothing,CC.MethodTableView}=nothing)
+    method_table_view === nothing ||
+        return generic_methodinstance(ft, tt, method_table_view, world)
     sig = signature_type_by_tt(ft, tt)
-
-    match = if method_table_view === nothing
-        first(CC._findsup(sig, nothing, world))
-    else
-        # e.g. an overlay table: prefer its methods, falling back to the global table
-        first(CC.findsup(sig, method_table_view))
-    end
+    match = first(CC._findsup(sig, nothing, world))
     match === nothing && throw(MethodError(ft, tt, world))
-
-    mi = CC.specialize_method(match)
-
-    return mi::MethodInstance
+    return CC.specialize_method(match)::MethodInstance
 end
+
+# through a view, e.g. of overlay tables: prefer their methods, falling back to the global
+# table. `world` is only used to report a failure.
+function generic_methodinstance(@nospecialize(ft::Type), @nospecialize(tt::Type),
+                                view::CC.MethodTableView,
+                                world::Union{Nothing,Integer}=nothing)
+    sig = signature_type_by_tt(ft, tt)
+    match = first(CC.findsup(sig, view))
+    match === nothing &&
+        throw(MethodError(ft, tt, @something(world, method_table_view_world(view))))
+    return CC.specialize_method(match)::MethodInstance
+end
+
 
 # On 1.11+ (JuliaLang/julia#52572 / JuliaLang/julia#52233) `jl_method_lookup_by_tt` returns
 # a usable `MethodInstance` directly, so we just call it.
@@ -118,6 +133,9 @@ end
 
     return mi
 end
+
+methodinstance(@nospecialize(ft::Type), @nospecialize(tt::Type), view::CC.MethodTableView) =
+    generic_methodinstance(ft, tt, view)
 
 # On 1.10 we always use the generic lookup. (A @generated fast path used to exist,
 # but it was unreachable: the (ft::Type, tt::Type) method above it always won dispatch.)
@@ -249,6 +267,14 @@ end
 
 stack_method_tables(world::UInt, mts::Core.MethodTable...) =
     MethodTableStack(world, Core.MethodTable[mts...])
+
+# the world a view looks methods up in, for the views we know
+method_table_view_world(view::CC.MethodTableView) = typemax(UInt)
+method_table_view_world(view::Union{CC.InternalMethodTable,CC.OverlayMethodTable,
+                                    MethodTableStack,StackedMethodTable}) = view.world
+@static if isdefined(CC, :CachedMethodTable)
+    method_table_view_world(view::CC.CachedMethodTable) = method_table_view_world(view.table)
+end
 
 
 ## interpreter
