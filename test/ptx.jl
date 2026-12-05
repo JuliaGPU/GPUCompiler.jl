@@ -1162,6 +1162,30 @@ end
     @test !occursin("sub.rn.f32", ptx)
 end
 
+@testset "FMA contraction disabled" begin
+    function contract(x)
+        for _ in 1:8
+            x = 2.001f0 * x - x
+        end
+        return x
+    end
+
+    ptx = sprint(io->PTX.code_native(io, contract, Tuple{Float32}; backend, fma_contraction=false))
+    @test occursin("mul.rn.f32", ptx)
+    @test occursin("sub.rn.f32", ptx)
+    @test !occursin("fma", ptx)
+
+    # explicitly contractable operations are still fused
+    explicit(x) = muladd(2.001f0, x, -x)
+    ptx = sprint(io->PTX.code_native(io, explicit, Tuple{Float32}; backend, fma_contraction=false))
+    @test occursin("fma.rn.f32", ptx)
+
+    job, _ = PTX.create_job(contract, Tuple{Float32}; backend, fma_contraction=false)
+    fused, _ = PTX.create_job(contract, Tuple{Float32}; backend)
+    @test hash(job.config.target) != hash(fused.config.target)
+    @test GPUCompiler.cache_owner(job) != GPUCompiler.cache_owner(fused)
+end
+
 @testset "fastmath" begin
     # `fastmath=true` on the target calls `apply_fastmath!` from
     # `finish_linked_module!`, stamping `unsafe-fp-math` + fast-math flags on
