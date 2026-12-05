@@ -2,17 +2,6 @@
 
 export InvalidIRError
 
-# TODO: upstream
-function method_matches(@nospecialize(tt::Type{<:Tuple}); world::Integer)
-    methods = Core.MethodMatch[]
-    matches = Base._methods_by_ftype(tt, -1, world)
-    matches === nothing && return methods
-    for match in matches::Vector
-        push!(methods, match::Core.MethodMatch)
-    end
-    return methods
-end
-
 function typeinf_type(mi::MethodInstance; interp::CC.AbstractInterpreter)
     @static if hasmethod(Core.Compiler.typeinf_type, Tuple{CC.AbstractInterpreter, MethodInstance})
         rt = Core.Compiler.typeinf_type(interp, mi)
