@@ -50,4 +50,4 @@ uses_julia_runtime(job::CompilerJob{NativeCompilerTarget}) = job.config.target.j
 can_vectorize(job::CompilerJob{NativeCompilerTarget}) = true
 
 param_spill_address_space(@nospecialize(job::CompilerJob{NativeCompilerTarget})) = 0
-param_spill_generic_casts(@nospecialize(job::CompilerJob{NativeCompilerTarget})) = true
+param_spill_generic_casts(@nospecialize(job::CompilerJob{NativeCompilerTarget}), as::Int) = true

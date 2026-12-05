@@ -71,9 +71,12 @@ they don't fit their `kernel_param_budget`, or `nothing` if the target doesn't s
 param_spill_address_space(@nospecialize(job::CompilerJob)) = nothing
 
 # whether uses of a spilled argument that can't be rewritten to use the global pointer, i.e.
-# call operands, may receive the pointer cast to the address space Julia uses there instead.
-# this isn't valid where Julia's address spaces are private memory, as on SPIR-V.
-param_spill_generic_casts(@nospecialize(job::CompilerJob)) = false
+# call operands, may receive the pointer cast to `as`, the address space Julia uses there.
+# this isn't valid where Julia's address spaces are private memory.
+param_spill_generic_casts(@nospecialize(job::CompilerJob), as::Int) = false
+
+# called when a spilled argument is cast for a call operand (see `param_spill_generic_casts`)
+param_spill_generic_cast!(@nospecialize(job::CompilerJob), mod::LLVM.Module) = nothing
 
 # the bytes the parameters with the given sizes and alignments take, laid out in order
 function param_footprint(slots)
@@ -92,7 +95,6 @@ function param_spill_obstacle(@nospecialize(job::CompilerJob), param::LLVM.Argum
                               align::Int)
     LLVM.only_reads_memory(param) || return "it may be written to"
     LLVM.does_not_capture(param) || return "its address may be captured"
-    generic_casts = param_spill_generic_casts(job)
     # pointers derived from the argument, and whether only by `inbounds` GEPs
     worklist = Tuple{LLVM.Value,Bool}[(param, true)]
     while !isempty(worklist)
@@ -121,7 +123,8 @@ function param_spill_obstacle(@nospecialize(job::CompilerJob), param::LLVM.Argum
             elseif inst isa LLVM.CallInst && use.operand_index <= length(LLVM.arguments(inst))
                 callee = LLVM.called_operand(inst)
                 name = callee isa LLVM.Function ? "`$(LLVM.name(callee))`" : "a function"
-                generic_casts || return "it is passed to $name"
+                as = LLVM.addrspace(LLVM.value_type(val))
+                param_spill_generic_casts(job, as) || return "it is passed to $name"
                 # intrinsics can depend on the memory the pointer points to, e.g. whether
                 # it's local, or because they access it volatilely
                 callee isa LLVM.Function && LLVM.isintrinsic(callee) &&
@@ -383,6 +386,7 @@ function retarget_uses!(@nospecialize(job::CompilerJob), builder::IRBuilder,
             # a call operand (see `param_spill_obstacle`)
             LLVM.operands(inst)[use.operand_index] =
                 addrspacecast!(builder, new, LLVM.value_type(old))
+            param_spill_generic_cast!(job, LLVM.parent(LLVM.parent(LLVM.parent(inst))))
             continue
         end
         @assert isempty(LLVM.uses(inst))

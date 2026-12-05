@@ -154,7 +154,7 @@ dwarf_version(target::PTXCompilerTarget) = Int32(2) # Cuda only supports dwarfv2
 can_vectorize(job::CompilerJob{PTXCompilerTarget}) = true
 
 param_spill_address_space(@nospecialize(job::CompilerJob{PTXCompilerTarget})) = 1
-param_spill_generic_casts(@nospecialize(job::CompilerJob{PTXCompilerTarget})) = true
+param_spill_generic_casts(@nospecialize(job::CompilerJob{PTXCompilerTarget}), as::Int) = true
 
 # NVPTX knows `block`, `cluster` and `device`. PTX has no scope for a warp, so use the block
 # one for subgroups, like Clang does.

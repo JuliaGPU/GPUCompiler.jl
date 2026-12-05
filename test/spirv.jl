@@ -113,8 +113,7 @@ end
             return
         end
 
-        # Julia's address spaces are private memory here, so a function that isn't inlined
-        # can't take a pointer to global memory
+        # a function that isn't inlined takes the spilled argument as a generic pointer
         @noinline child(t, i) = @inbounds t[i]
         function noinline(t::T, u::NTuple{32,Float32}, i::Int, out::Ptr{Float32})
             unsafe_store!(out, child(t, i) + @inbounds u[i])
@@ -141,8 +140,19 @@ end
 
     tt = Tuple{T,NTuple{32,Float32},Int,Ptr{Float32}}
     @test plan(mod.noinline, tt; kernel_param_budget=300) ==
-          ParamSpillPlan([SpilledParam(3, 128, 4)], [2], 280)
-    @test_throws ParamBudgetError plan(mod.noinline, tt; kernel_param_budget=200)
+          ParamSpillPlan([SpilledParam(2, 256, 4)], Int[], 152)
+    @test plan(mod.noinline, tt; kernel_param_budget=100) ==
+          ParamSpillPlan([SpilledParam(2, 256, 4), SpilledParam(3, 128, 4)], Int[], 32)
+    @test @filecheck begin
+        @check_label "define internal fastcc float @{{(julia|j)_child_[0-9]+}}"
+        @check_same cond=opaque_ptrs "(ptr addrspace(4)"
+        @check "load float, ptr addrspace(4)"
+        @check_label "define spir_kernel void @_Z8noinline"
+        @check_not "alloca"
+        @check cond=opaque_ptrs "addrspacecast ptr addrspace(1) {{.*}} to ptr addrspace(4)"
+        SPIRV.code_llvm(mod.noinline, tt; backend, kernel=true, kernel_param_budget=300,
+                        dump_module=true)
+    end
 
     # comparing the pointer against null
     @test plan(mod.search, Tuple{mod.Segments,Int,Ptr{Int}}; kernel_param_budget=100) ==

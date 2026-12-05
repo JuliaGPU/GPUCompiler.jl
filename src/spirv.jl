@@ -170,9 +170,223 @@ isintrinsic(@nospecialize(job::CompilerJob{SPIRVCompilerTarget}), fn::String) =
 # translator does not support
 optimization_options(@nospecialize(target::SPIRVCompilerTarget)) = (; switch_to_lookup=false)
 
-# CrossWorkgroup. Julia's address spaces become Function (private) pointers, which a global
-# pointer can't be cast to, so only arguments whose uses can all be rewritten are spilled.
+# CrossWorkgroup.
 param_spill_address_space(@nospecialize(job::CompilerJob{SPIRVCompilerTarget})) = 1
+
+# a spilled argument that is passed by reference to a function that isn't inlined gets cast to
+# the Generic storage class (see `spirv_generic_references`). `Ptr` operands are Function
+# (private) pointers, which a global pointer can't be cast to.
+param_spill_generic_casts(@nospecialize(job::CompilerJob{SPIRVCompilerTarget}), as::Int) =
+    spirv_generic_references(job) !== :never && as in (10, 11, 12, 13)
+
+
+## generic pointers
+#
+# Julia passes aggregates by reference to functions that aren't inlined, and doesn't know which
+# memory such a reference points to: a stack slot, a kernel argument, or global memory (e.g.
+# an argument passed through memory, see `spill_params!`). Julia's address spaces for references
+# (tracked, derived, ...) are therefore mapped to the Generic storage class, as clang does for
+# OpenCL C 2.0 and SYCL, rather than to the Function storage class (private memory) like
+# `RemoveJuliaAddrspacesPass` would. Allocas, and `Ptr`s, stay private; Julia casts allocas to
+# its address spaces explicitly, which become valid casts to Generic. `InferAddressSpaces`
+# then resolves the accesses through pointers whose origin is known within a function, so
+# only the pointers that cross function boundaries remain generic.
+#
+# PROTOTYPE: selected by the `spirv_generic_references` preference: "always", "spill" (only
+# for kernels whose spilled arguments are passed to a function that isn't inlined), or "never".
+const spirv_generic_mode = Symbol(@load_preference("spirv_generic_references", "spill"))
+
+function spirv_generic_references(@nospecialize(job::CompilerJob{SPIRVCompilerTarget}))
+    # the remapping only supports opaque pointers
+    supports_typed_pointers(context()) && return :never
+    return spirv_generic_mode
+end
+
+# InferAddressSpaces needs to know which address space is the generic one
+struct SPIRVTTI <: LLVM.AbstractTargetTransformInfo end
+LLVM.flat_address_space(::SPIRVTTI) = UInt(4)
+# casts between Generic and the Function, CrossWorkgroup and Workgroup storage classes
+LLVM.is_valid_addr_space_cast(::SPIRVTTI, from::Unsigned, to::Unsigned) =
+    from == to || (from == 4 && to in (0, 1, 3)) || (to == 4 && from in (0, 1, 3))
+LLVM.addrspaces_may_alias(::SPIRVTTI, a::Unsigned, b::Unsigned) =
+    a == b || a == 4 || b == 4
+
+const generic_references_md = "gpucompiler.generic_references"
+
+param_spill_generic_cast!(@nospecialize(job::CompilerJob{SPIRVCompilerTarget}),
+                          mod::LLVM.Module) = (get!(LLVM.metadata(mod), generic_references_md); nothing)
+
+# whether to map Julia's address spaces in `mod` to the Generic storage class
+function use_generic_references(@nospecialize(job::CompilerJob{SPIRVCompilerTarget}),
+                                mod::LLVM.Module)
+    mode = spirv_generic_references(job)
+    marked = haskey(LLVM.metadata(mod), generic_references_md)
+    marked && delete!(LLVM.metadata(mod), generic_references_md)
+    mode === :always && return true
+    return mode === :spill && marked
+end
+
+function remove_julia_addrspaces!(@nospecialize(job::CompilerJob{SPIRVCompilerTarget}),
+                                  mod::LLVM.Module)
+    if !use_generic_references(job, mod)
+        run!(RemoveJuliaAddrspacesPass(), mod)
+        return true
+    end
+    remap_julia_addrspaces!(mod, 4)
+    @dispose pb=PassBuilder() begin
+        LLVM.target_transform_info!(pb, SPIRVTTI())
+        add!(pb, FunctionPassManager()) do fpm
+            add!(fpm, InferAddressSpacesPass())
+        end
+        run!(pb, mod)
+    end
+    return true
+end
+
+# the type `T` with pointers in Julia's address spaces in address space `as` (opaque pointers)
+function remap_julia_addrspaces(@nospecialize(T::LLVMType), as::Int)
+    if T isa LLVM.PointerType
+        return LLVM.addrspace(T) in (10, 11, 12, 13) ? LLVM.PointerType(as) : T
+    elseif T isa LLVM.FunctionType
+        return LLVM.FunctionType(remap_julia_addrspaces(LLVM.return_type(T), as),
+                                 LLVMType[remap_julia_addrspaces(P, as)
+                                          for P in LLVM.parameters(T)];
+                                 vararg=LLVM.isvararg(T))
+    elseif T isa LLVM.StructType
+        something(LLVM.name(T), "") == "" || return T   # (Julia's aggregates are literal structs)
+        return LLVM.StructType(LLVMType[remap_julia_addrspaces(E, as) for E in LLVM.elements(T)];
+                               packed=LLVM.ispacked(T))
+    elseif T isa LLVM.ArrayType
+        return LLVM.ArrayType(remap_julia_addrspaces(T.element_type, as), LLVM.array_length(T))
+    elseif T isa LLVM.VectorType
+        return LLVM.VectorType(remap_julia_addrspaces(T.element_type, as), LLVM.vector_length(T))
+    else
+        return T
+    end
+end
+
+# whether `f` uses a value in one of Julia's address spaces
+function uses_julia_addrspaces(f::LLVM.Function, as::Int)
+    changes(T) = remap_julia_addrspaces(T, as) != T
+    changes(f.function_type) && return true
+    for bb in f.blocks, inst in bb.instructions
+        changes(LLVM.value_type(inst)) && return true
+        any(op -> changes(LLVM.value_type(op)), LLVM.operands(inst)) && return true
+        inst isa LLVM.AllocaInst && changes(LLVM.allocated_type(inst)) && return true
+        inst isa LLVM.GetElementPtrInst && changes(LLVM.source_element_type(inst)) &&
+            return true
+    end
+    return false
+end
+
+# Like `RemoveJuliaAddrspacesPass`, but mapping Julia's address spaces to `as` instead of 0.
+function remap_julia_addrspaces!(mod::LLVM.Module, as::Int)
+    map_type(T) = remap_julia_addrspaces(T, as)
+    for gv in mod.globals
+        map_type(LLVM.global_value_type(gv)) == LLVM.global_value_type(gv) ||
+            error("Global $(LLVM.name(gv)) holds a pointer in one of Julia's address spaces")
+    end
+
+    # functions whose signature changes, or whose body does
+    replaced = Pair{LLVM.Function,LLVM.Function}[]
+    value_map = Dict{LLVM.Value,LLVM.Value}()
+    for f in collect(mod.functions)
+        isdeclaration(f) || uses_julia_addrspaces(f, as) || continue
+        ft = f.function_type
+        new_ft = map_type(ft)
+        if isdeclaration(f)
+            new_ft == ft && continue
+            if LLVM.isintrinsic(f)
+                intr = LLVM.Intrinsic(f)
+                new_f = LLVM.Function(mod, intr, LLVM.overload_types(intr, new_ft))
+                value_map[f] = new_f
+                push!(replaced, f => new_f)
+                continue
+            end
+        end
+        # `byval` arguments are copies in private memory, cast to Generic on entry
+        byval = Bool[!isdeclaration(f) && haskey(f.parameter_attributes[i], :byval) &&
+                     LLVM.parameters(new_ft)[i] != LLVM.parameters(ft)[i]
+                     for i in 1:length(f.parameters)]
+        if any(byval)
+            new_ft = LLVM.FunctionType(LLVM.return_type(new_ft),
+                                       LLVMType[byval[i] ? LLVM.PointerType() : T
+                                                for (i, T) in enumerate(LLVM.parameters(new_ft))];
+                                       vararg=LLVM.isvararg(new_ft))
+        end
+        new_f = LLVM.Function(mod, "", new_ft)
+        new_f.linkage = f.linkage
+        new_f.callconv = f.callconv
+        for (i, (arg, new_arg)) in enumerate(zip(f.parameters, new_f.parameters))
+            new_arg.name = LLVM.name(arg)
+            byval[i] || (value_map[arg] = new_arg)
+        end
+        if any(byval)
+            @dispose builder=IRBuilder() begin
+                position!(builder, LLVM.at_end(BasicBlock(new_f, "conversion")))
+                for (i, arg) in enumerate(f.parameters)
+                    byval[i] || continue
+                    value_map[arg] = addrspacecast!(builder, new_f.parameters[i],
+                                                    LLVM.PointerType(as))
+                end
+            end
+        end
+        if isdeclaration(f)
+            for attr in collect(f.function_attributes)
+                push!(new_f.function_attributes, attr)
+            end
+            for i in 1:length(f.parameters)
+                append!(new_f.parameter_attributes[i], collect(f.parameter_attributes[i]))
+            end
+        end
+        value_map[f] = new_f
+        push!(replaced, f => new_f)
+    end
+    isempty(replaced) && return false
+
+    # an `addrspacecast` between two of Julia's address spaces becomes a no-op
+    function materializer(val)
+        val isa LLVM.ConstantExpr && LLVM.opcode(val) == LLVM.API.LLVMAddrSpaceCast ||
+            return nothing
+        src = LLVM.operands(val)[1]
+        src_T = LLVM.value_type(src)
+        map_type(src_T) == src_T && map_type(LLVM.value_type(val)) == src_T || return nothing
+        return src
+    end
+    for (f, new_f) in replaced
+        isdeclaration(f) && continue
+        has_entry = !isempty(new_f.blocks)
+        clone_into!(new_f, f; value_map, changes=LLVM.CloneFunctionChangeType.GlobalChanges,
+                    type_mapper=map_type, materializer)
+        if has_entry
+            @dispose builder=IRBuilder() begin
+                position!(builder, LLVM.at_end(first(new_f.blocks)))
+                br!(builder, collect(new_f.blocks)[2])
+            end
+            # `CloneFunctionInto` only copies the attributes of arguments mapped to arguments
+            for (i, arg) in enumerate(f.parameters)
+                value_map[arg] isa LLVM.Argument && continue
+                append!(new_f.parameter_attributes[i], collect(f.parameter_attributes[i]))
+            end
+        end
+        for bb in new_f.blocks, inst in collect(bb.instructions)
+            inst isa LLVM.AddrSpaceCastInst || continue
+            src = LLVM.operands(inst)[1]
+            if LLVM.value_type(src) == LLVM.value_type(inst)
+                replace_uses!(inst, src)
+                erase!(inst)
+            end
+        end
+    end
+    for (f, new_f) in replaced
+        replace_metadata_uses!(f, new_f)
+        # e.g. `llvm.used` (the types match with opaque pointers)
+        isempty(LLVM.uses(f)) || replace_uses!(f, new_f)
+        LLVM.isintrinsic(f) || take_name!(new_f, f)
+        erase!(f)
+    end
+    return true
+end
 
 function finish_module!(job::CompilerJob{SPIRVCompilerTarget}, mod::LLVM.Module,
                         entry::LLVM.Function)

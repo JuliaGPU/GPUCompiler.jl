@@ -68,6 +68,7 @@ function optimize!(@nospecialize(job::CompilerJob), mod::LLVM.Module,
             register!(pb, CleanupKernelStatePass(job))
             register!(pb, IRCEWithCleanupPass(job))
             register!(pb, AnnotateThrowBranchesPass())
+            register!(pb, GPURemoveJuliaAddrspacesPass(job))
 
             add!(pb, ModulePassManager()) do mpm
                 buildNewPMPipeline!(mpm, job, opt_level)
@@ -507,7 +508,11 @@ function buildIntrinsicLoweringPipeline(mpm, @nospecialize(job::CompilerJob), op
     end
 
     # remove Julia address spaces
-    add!(mpm, RemoveJuliaAddrspacesPass())
+    if job.config.target isa SPIRVCompilerTarget
+        add!(mpm, GPURemoveJuliaAddrspacesPass(job))
+    else
+        add!(mpm, RemoveJuliaAddrspacesPass())
+    end
 
     # Julia's operand bundles confuse the inliner, so repeat here now they are gone.
     # FIXME: we should fix the inliner so that inlined code gets optimized early-on
@@ -590,6 +595,14 @@ function (self::CPUFeatures)(mod::LLVM.Module)
     return changed
 end
 GPULowerCPUFeaturesPass(job) = ModulePass("GPULowerCPUFeatures", CPUFeatures(job))
+
+# PROTOTYPE: let the SPIR-V target choose where Julia's address spaces go
+struct RemoveJuliaAddrspaces
+    job::CompilerJob
+end
+(self::RemoveJuliaAddrspaces)(mod::LLVM.Module) = remove_julia_addrspaces!(self.job, mod)
+GPURemoveJuliaAddrspacesPass(job) =
+    ModulePass("GPURemoveJuliaAddrspaces", RemoveJuliaAddrspaces(job))
 
 # GC lowering introduces calls to `gc_pool_alloc` during optimization, long after the runtime
 # library was linked and internalized. linking it again then would import fresh copies of
