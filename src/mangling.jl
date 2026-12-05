@@ -25,7 +25,9 @@ function safe_name(@nospecialize(t::Type{<:Function}))
 end
 safe_name(::Type{Union{}}) = "Bottom"
 
-safe_name(@nospecialize(x)) = safe_name(repr(x))
+# print in the latest world: the compiler may run in an older world (e.g. through
+# `invoke_in_world`) than the methods that print a value
+safe_name(@nospecialize(x)) = safe_name(Base.invokelatest(repr, x)::String)
 
 
 # C++ mangling
