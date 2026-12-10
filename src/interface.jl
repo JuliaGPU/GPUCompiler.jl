@@ -806,6 +806,12 @@ finish_linked_module!(@nospecialize(job::CompilerJob), mod::LLVM.Module) = retur
 # post-Julia optimization processing of the module
 optimize_module!(@nospecialize(job::CompilerJob), mod::LLVM.Module) = return
 
+# the address space that Julia's references (pointers in its address spaces for the objects
+# it manages, see `remap_julia_addrspaces!`) are lowered to. these pointers can point to any
+# memory a kernel uses (the stack, global memory, ...), so this should be the generic
+# address space.
+julia_reference_addrspace(@nospecialize(job::CompilerJob)) = 0
+
 # post-runtime-intrinsic-lowering processing of the module
 finish_runtime_intrinsics!(@nospecialize(job::CompilerJob), mod::LLVM.Module) = false
 

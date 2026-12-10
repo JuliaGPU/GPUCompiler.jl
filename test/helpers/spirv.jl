@@ -17,10 +17,12 @@ function create_job(@nospecialize(func), @nospecialize(types);
                    supports_fp16=true, supports_fp64=true, supports_bfloat16=false,
                    backend::Symbol, driver::Symbol=:generic, extensions::String="",
                    atomics::SPIRVAtomics=SPIRVAtomics(), exception_sites::Bool=false,
+                   supports_generic_pointers::Bool=false,
                    kwargs...)
     config_kwargs, kwargs = GPUToolbox.partition_kwargs(kwargs, GPUCompiler.CONFIG_KWARGS)
     source = methodinstance(typeof(func), Base.to_tuple_type(types), Base.get_world_counter())
     target = SPIRVCompilerTarget(; backend, validate=true, optimize=true, extensions, atomics,
+                                   supports_generic_pointers,
                                    supports_fp16, supports_fp64, supports_bfloat16, driver)
     params = CompilerParams(exception_sites)
     config = CompilerConfig(target, params; kernel=false, config_kwargs...)

@@ -68,6 +68,7 @@ function optimize!(@nospecialize(job::CompilerJob), mod::LLVM.Module,
             register!(pb, CleanupKernelStatePass(job))
             register!(pb, IRCEWithCleanupPass(job))
             register!(pb, AnnotateThrowBranchesPass())
+            register!(pb, GPULowerJuliaAddrspacesPass(job))
 
             add!(pb, ModulePassManager()) do mpm
                 buildNewPMPipeline!(mpm, job, opt_level)
@@ -507,7 +508,11 @@ function buildIntrinsicLoweringPipeline(mpm, @nospecialize(job::CompilerJob), op
     end
 
     # remove Julia address spaces
-    add!(mpm, RemoveJuliaAddrspacesPass())
+    if julia_reference_addrspace(job) == 0
+        add!(mpm, RemoveJuliaAddrspacesPass())
+    else
+        add!(mpm, GPULowerJuliaAddrspacesPass(job))
+    end
 
     # Julia's operand bundles confuse the inliner, so repeat here now they are gone.
     # FIXME: we should fix the inliner so that inlined code gets optimized early-on
