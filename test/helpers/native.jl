@@ -26,12 +26,14 @@ module Runtime end
 NativeCompilerJob = CompilerJob{NativeCompilerTarget,CompilerParams}
 GPUCompiler.runtime_module(::NativeCompilerJob) = Runtime
 
-GPUCompiler.method_table(@nospecialize(job::NativeCompilerJob)) = job.config.params.method_table
+NativeCompilerConfig = CompilerConfig{NativeCompilerTarget,CompilerParams}
 # `method_table` can also be a tuple of tables, ordered from most to least specific
-GPUCompiler.method_tables(@nospecialize(job::NativeCompilerJob)) =
-    let mt = job.config.params.method_table
+GPUCompiler.method_tables(@nospecialize(config::NativeCompilerConfig)) =
+    let mt = config.params.method_table
         mt isa Tuple ? mt : (mt,)
     end
+GPUCompiler.method_tables(@nospecialize(job::NativeCompilerJob)) =
+    GPUCompiler.method_tables(job.config)
 GPUCompiler.can_safepoint(@nospecialize(job::NativeCompilerJob)) = job.config.params.entry_safepoint
 GPUCompiler.param_spill_generic_casts(@nospecialize(job::NativeCompilerJob), as::Int) =
     job.config.params.spill_casts
@@ -86,11 +88,15 @@ function create_job(@nospecialize(func), @nospecialize(types);
                     relocations::Symbol=:bake, jlruntime::Bool=true,
                     spill_casts::Bool=true, kwargs...)
     config_kwargs, kwargs = GPUToolbox.partition_kwargs(kwargs, GPUCompiler.CONFIG_KWARGS)
-    source = methodinstance(typeof(func), Base.to_tuple_type(types), Base.get_world_counter())
     target = NativeCompilerTarget(;jlruntime)
     params = CompilerParams(entry_safepoint, method_table, relocations, spill_casts)
     config = CompilerConfig(target, params; kernel=false, config_kwargs...)
-    CompilerJob(source, config), kwargs
+    # look the function up like inference looks up what it calls, so that an overlay of the
+    # function itself is compiled
+    world = Base.get_world_counter()
+    source = methodinstance(typeof(func), Base.to_tuple_type(types),
+                            GPUCompiler.method_table_view(config, world))
+    CompilerJob(source, config, world), kwargs
 end
 
 # Add an object to a fresh ORC JIT and supply its relocation words, the loader in miniature.

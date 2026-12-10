@@ -3,41 +3,63 @@
 using InteractiveUtils: highlighting
 using Base: hasgenerator
 
-function method_instances(@nospecialize(tt::Type), world::UInt=Base.get_world_counter())
-    return map(Core.Compiler.specialize_method, method_matches(tt; world))
-end
-
-function code_lowered_by_type(@nospecialize(tt); generated::Bool=true, debuginfo::Symbol=:default,
-                              world::UInt=Base.get_world_counter())
-
+# like `Base.code_lowered`, but for a specific method instance
+function code_lowered_by_mi(mi::MethodInstance; world::UInt=Base.get_world_counter(),
+                            generated::Bool=true, debuginfo::Symbol=:default)
+    ccall(:jl_is_in_pure_context, Bool, ()) &&
+        error("code reflection cannot be used from generated functions")
     debuginfo = Base.IRShow.debuginfo(debuginfo)
     if debuginfo !== :source && debuginfo !== :none
         throw(ArgumentError("'debuginfo' must be either :source or :none"))
     end
-    return map(method_instances(tt, world)) do m
-        if generated && hasgenerator(m)
-            if Base.may_invoke_generator(m)
-                @static if VERSION >= v"1.12.0-DEV.435"
-                    return ccall(:jl_code_for_staged, Ref{CodeInfo}, (Any, UInt, Ptr{Cvoid}),
-                                 m, world, C_NULL)
-                else
-                    return ccall(:jl_code_for_staged, Any, (Any, UInt), m, world)::CodeInfo
-                end
+    if generated && hasgenerator(mi)
+        if Base.may_invoke_generator(mi)
+            code = @static if VERSION >= v"1.12.0-DEV.435"
+                ccall(:jl_code_for_staged, Ref{CodeInfo}, (Any, UInt, Ptr{Cvoid}),
+                      mi, world, C_NULL)
             else
-                error("Could not expand generator for `@generated` method ", m, ". ",
-                      "This can happen if the provided argument types (", tt, ") are ",
-                      "not leaf types, but the `generated` argument is `true`.")
+                ccall(:jl_code_for_staged, Any, (Any, UInt), mi, world)::CodeInfo
             end
+            return Any[code]
+        else
+            error("Could not expand generator for `@generated` method ", mi, ". ",
+                  "This can happen if the provided argument types (", mi.specTypes, ") are ",
+                  "not leaf types, but the `generated` argument is `true`.")
         end
-        code = Base.uncompressed_ir(m.def::Method)
-        debuginfo === :none && Base.remove_linenums!(code)
-        return code
     end
+    code = Base.uncompressed_ir(mi.def::Method)
+    debuginfo === :none && Base.remove_linenums!(code)
+    return Any[code]
 end
 
-function code_warntype_by_type(io::IO, @nospecialize(tt);
-                       debuginfo::Symbol=:default, optimize::Bool=false, kwargs...)
-    for (src, rettype) in Base.code_typed_by_type(tt; optimize, kwargs...)
+# like `Base.code_typed_by_type`, but for a specific method instance. The interpreter
+# determines the world; `world` is only accepted to say the same.
+function code_typed_by_mi(mi::MethodInstance; interp::CC.AbstractInterpreter,
+                          world::UInt=get_inference_world(interp),
+                          optimize::Bool=true, debuginfo::Symbol=:default)
+    world == get_inference_world(interp) ||
+        throw(ArgumentError("cannot reflect in world $world on code that is compiled in world $(get_inference_world(interp))"))
+    ccall(:jl_is_in_pure_context, Bool, ()) &&
+        error("code reflection cannot be used from generated functions")
+    debuginfo = Base.IRShow.debuginfo(debuginfo)
+    if debuginfo !== :source && debuginfo !== :none
+        throw(ArgumentError("'debuginfo' must be either :source or :none"))
+    end
+    ret = @static if hasmethod(CC.typeinf_code, Tuple{CC.AbstractInterpreter,MethodInstance,Bool})
+        CC.typeinf_code(interp, mi, optimize)
+    else
+        CC.typeinf_code(interp, mi.def::Method, mi.specTypes, mi.sparam_vals, optimize)
+    end
+    # 1.10/1.11 return the code and its return type, later versions only the code
+    code, rt = ret isa Tuple ? ret : (ret, ret === nothing ? Any : ret.rettype)
+    code === nothing && return Any[mi.def => Any]
+    debuginfo === :none && Base.remove_linenums!(code)
+    return Any[code => rt]
+end
+
+function code_warntype_by_mi(io::IO, mi::MethodInstance;
+                             debuginfo::Symbol=:default, optimize::Bool=false, kwargs...)
+    for (src, rettype) in code_typed_by_mi(mi; optimize, kwargs...)
         if src isa Core.CodeInfo
             code_warntype(io, src, rettype; debuginfo)
         else
