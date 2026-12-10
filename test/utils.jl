@@ -147,6 +147,16 @@ end
 
     # problematic examples
     @test mangle(identity, String, Matrix{Float32}, Broadcast.Broadcasted{Broadcast.ArrayStyle{Matrix{Float32}}, Tuple{Base.OneTo{Int64}, Base.OneTo{Int64}}, typeof(Base.literal_pow), Tuple{Base.RefValue{typeof(sin)}, Broadcast.Extruded{Matrix{Float32}, Tuple{Bool, Bool}, Tuple{Int64, Int64}}}}) == "identity(String, Array<Float32, 2>, Broadcasted<ArrayStyle<Array<Float32, 2>>, Tuple<OneTo<Int64>, OneTo<Int64>>, literal_pow, Tuple<RefValue<sin>, Extruded<Array<Float32, 2>, Tuple<Bool, Bool>, Tuple<Int64, Int64>>>>)"
+
+    # the compiler may run in an older world than the methods that print a type parameter
+    # value (e.g. when invoked through `invoke_in_world` to reuse precompiled code)
+    world = Base.get_world_counter()
+    @eval struct NewerVector <: AbstractVector{Float32} end
+    @eval Base.size(::NewerVector) = (2,)
+    @eval Base.getindex(::NewerVector, i::Int) = Float32(i)
+    sig = Tuple{typeof(identity), Val{@eval(NewerVector())}}
+    @test Base.invoke_in_world(world, GPUCompiler.mangle_sig, sig) ==
+          Base.invokelatest(GPUCompiler.mangle_sig, sig)
 end
 
 @testset "highlighting" begin
