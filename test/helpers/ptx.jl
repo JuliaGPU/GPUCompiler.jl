@@ -9,7 +9,9 @@ import ..TestRuntime
 struct CompilerParams <: AbstractCompilerParams
     patch::Bool
     exception_sites::Bool
-    CompilerParams(patch::Bool=false, exception_sites::Bool=false) = new(patch, exception_sites)
+    opaque_strings::Bool
+    CompilerParams(patch::Bool=false, exception_sites::Bool=false,
+                   opaque_strings::Bool=false) = new(patch, exception_sites, opaque_strings)
 end
 
 PTXCompilerJob = CompilerJob{PTXCompilerTarget,CompilerParams}
@@ -25,6 +27,11 @@ GPUCompiler.uses_exception_sites(@nospecialize(job::PTXCompilerJob)) =
 # `patch=true` keeps relocations symbolic (as CUDA.jl does); plain jobs resolve them in IR.
 GPUCompiler.relocation_lowering(@nospecialize(job::PTXCompilerJob)) =
     job.config.params.patch ? :patch : :bake
+
+# `opaque_strings=true` lets code pass String constants along (as a back-end that hands them
+# back to the host would)
+GPUCompiler.is_opaque_constant(@nospecialize(job::PTXCompilerJob), @nospecialize(value)) =
+    job.config.params.opaque_strings && value isa String
 
 struct PTXKernelState
     data::Int64
@@ -69,7 +76,7 @@ function create_job(@nospecialize(func), @nospecialize(types);
                     fastmath=false, fma_contraction=true, system_atomics=true,
                     target_debuginfo::Bool=false,
                     patch::Bool=false,
-                    exception_sites::Bool=false, kwargs...)
+                    exception_sites::Bool=false, opaque_strings::Bool=false, kwargs...)
     config_kwargs, kwargs = GPUToolbox.partition_kwargs(kwargs, GPUCompiler.CONFIG_KWARGS)
     source = methodinstance(typeof(func), Base.to_tuple_type(types), Base.get_world_counter())
     target = PTXCompilerTarget(; cap, ptx, feature_set, backend,
@@ -77,7 +84,7 @@ function create_job(@nospecialize(func), @nospecialize(types);
                                  fastmath, fma_contraction, system_atomics,
                                  # `debuginfo` is the reflection keyword (`code_llvm`)
                                  debuginfo=target_debuginfo)
-    params = CompilerParams(patch, exception_sites)
+    params = CompilerParams(patch, exception_sites, opaque_strings)
     config = CompilerConfig(target, params; kernel=false, config_kwargs...)
     CompilerJob(source, config), kwargs
 end

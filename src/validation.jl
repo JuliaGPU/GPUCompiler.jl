@@ -339,7 +339,8 @@ end
 
 # Device code can only embed Julia values that are isbits, which are copied into the module,
 # and Symbols and types, which are only compared and passed along. Any other value is only
-# reachable through its host address, which most devices cannot dereference.
+# reachable through its host address, which most devices cannot dereference. A back-end can
+# still let device code pass such an address along (see `is_opaque_constant`).
 #
 # Only relocations that are still symbolic during validation are checked: not those resolved
 # before optimization (the `:bake` strategy), nor the addresses Julia 1.10 embeds itself.
@@ -356,16 +357,16 @@ function check_constants!(@nospecialize(job::CompilerJob), errors::Vector{IRErro
         value isa Core.Binding && continue
         gv = get(mod.globals, rec.name, nothing)
         gv === nothing && continue
-        inst = constant_use(job, gv)
+        inst = is_opaque_constant(job, value) ? constant_read(job, gv) : constant_use(job, gv)
         inst === nothing && continue
         push!(errors, (UNSUPPORTED_CONSTANT, backtrace(inst), typeof(value)))
     end
     return errors
 end
 
-# The first instruction using the value loaded from a relocation slot, or `nothing`. Calls to
-# declarations that are not intrinsics are left out: those are reported themselves.
-function constant_use(@nospecialize(job::CompilerJob), slot::GlobalVariable)
+# The loads of the word in a relocation slot, through casts and merges of the slot's address.
+function slot_loads(slot::GlobalVariable)
+    loads = LLVM.LoadInst[]
     seen = Set{LLVM.Value}()
     worklist = LLVM.Value[slot]
     while !isempty(worklist)
@@ -375,20 +376,86 @@ function constant_use(@nospecialize(job::CompilerJob), slot::GlobalVariable)
         for use in address.uses
             user = use.user
             if user isa LLVM.LoadInst
-                for use in user.uses
-                    value_user = use.user
-                    if value_user isa LLVM.CallInst
-                        callee = value_user.called_operand
-                        callee isa LLVM.Function && isdeclaration(callee) &&
-                            !LLVM.isintrinsic(callee) && !isintrinsic(job, callee.name) &&
-                            continue
-                    end
-                    return value_user
-                end
+                push!(loads, user)
             elseif user isa LLVM.ConstantExpr ||
                    (user isa LLVM.Instruction && forwarded_addresses(user) !== nothing)
-                # the slot's address, cast or merged with other addresses
                 push!(worklist, user)
+            end
+        end
+    end
+    return loads
+end
+
+# The first instruction using the value loaded from a relocation slot, or `nothing`. Calls to
+# declarations that are not intrinsics are left out: those are reported themselves.
+function constant_use(@nospecialize(job::CompilerJob), slot::GlobalVariable)
+    for load in slot_loads(slot), use in load.uses
+        user = use.user
+        if user isa LLVM.CallInst
+            callee = user.called_operand
+            callee isa LLVM.Function && isdeclaration(callee) &&
+                !LLVM.isintrinsic(callee) && !isintrinsic(job, callee.name) &&
+                continue
+        end
+        return user
+    end
+    return nothing
+end
+
+# The first instruction that does more with the value loaded from a relocation slot than
+# pass it along, or `nothing`. Passing along is: casting it, merging it with other values,
+# comparing it, converting it to an integer, storing it, returning it (its uses at the call
+# sites are checked in turn) and handing it to a function defined in the module (as are the
+# uses of that parameter).
+#
+# This reports reads in ordinary code, such as the length of a String constant. It is not a
+# proof that the value is never read: a value that was stored and loaded again, or converted
+# to an integer and back, is not followed, and neither is a slot address that is handed to a
+# function before it is loaded from. It is not exact in the other direction either: a
+# function that returns the value is followed to all of its callers, so a read of what it
+# returns elsewhere is reported too.
+function constant_read(@nospecialize(job::CompilerJob), slot::GlobalVariable)
+    seen = Set{LLVM.Value}()
+    worklist = LLVM.Value[slot_loads(slot)...]
+    while !isempty(worklist)
+        value = pop!(worklist)
+        value in seen && continue
+        push!(seen, value)
+        for use in value.uses
+            user = use.user
+            if user isa LLVM.PHIInst || user isa LLVM.SelectInst ||
+               user isa LLVM.BitCastInst || user isa LLVM.AddrSpaceCastInst ||
+               user isa LLVM.FreezeInst
+                push!(worklist, user)
+            elseif user isa LLVM.PtrToIntInst || user isa LLVM.ICmpInst
+                continue
+            elseif user isa LLVM.StoreInst
+                # stored, as opposed to stored through
+                user.operands[2] == value && return user
+            elseif user isa LLVM.RetInst
+                f = LLVM.parent(LLVM.parent(user))
+                for use in f.uses
+                    call = use.user
+                    call isa LLVM.CallInst && call.called_operand == f || return user
+                    push!(worklist, call)
+                end
+            elseif user isa LLVM.CallInst
+                callee = user.called_operand
+                callee isa LLVM.Function || return user
+                if isdeclaration(callee)
+                    # calls to unknown functions are reported themselves
+                    (LLVM.isintrinsic(callee) || isintrinsic(job, callee.name)) && return user
+                else
+                    params = LLVM.parameters(callee)
+                    for (i, arg) in enumerate(LLVM.arguments(user))
+                        arg == value || continue
+                        # a variadic argument cannot be followed
+                        i <= length(params) || return user
+                        push!(worklist, params[i])
+                    end
+                end
+            else
+                return user
             end
         end
     end

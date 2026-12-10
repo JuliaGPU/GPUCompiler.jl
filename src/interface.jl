@@ -418,6 +418,27 @@ relocation_table_pointer(@nospecialize(job::CompilerJob), builder::IRBuilder,
 # replacements functions for operations like `Base.sin`)
 runtime_module(@nospecialize(job::CompilerJob)) = error("Not implemented")
 
+"""
+    is_opaque_constant(job, value) -> Bool
+
+Whether device code may pass the constant `value` along without reading it.
+
+Device code refers to a Julia value that is not isbits by its host address, which is why
+validation rejects such constants (except Symbols and types). A back-end that returns `true`
+here declares that it has a use for the address itself, for example handing it back to the
+host. Validation then accepts device code that only passes the value along (as an argument
+or return value of compiled functions, through a `phi` or `select`, in a comparison, or
+stored somewhere), and reports code that reads it. This is a diagnostic for ordinary code,
+not a guarantee: a value that is stored and loaded again, or converted to an integer and
+back, is not followed.
+
+The check applies to relocations that are still symbolic when the IR is validated, so not
+with the `:bake` [`relocation_lowering`](@ref) strategy and not on Julia 1.10. The word
+device code holds is what [`resolved_relocations`](@ref) returns for the record whose
+target is `JuliaValueRef(value)`; resolving it roots the value for the life of the process.
+"""
+is_opaque_constant(@nospecialize(job::CompilerJob), @nospecialize(value)) = false
+
 # check if a function is an intrinsic that can assumed to be always available
 isintrinsic(@nospecialize(job::CompilerJob), fn::String) = false
 
