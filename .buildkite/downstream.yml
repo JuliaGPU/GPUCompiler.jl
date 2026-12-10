@@ -46,7 +46,9 @@ steps:
 
   # The oneAPI runner is one Iris Xe GPU shared by several agents, so on pull requests
   # skip GPUArrays' test suite, which takes most of the run time. OpenCL.jl's step still
-  # runs that suite on SPIR-V, and branch builds run everything.
+  # runs that suite on SPIR-V, and branch builds run everything. Pull requests from forks
+  # are built from a `ci/pr-<N>` branch (see .github/workflows/BuildkiteRelay.yml), so
+  # those count as pull requests too.
   - label: "oneAPI.jl"
     plugins:
       - JuliaCI/julia#v1:
@@ -65,7 +67,8 @@ steps:
 
       julia -e 'println("+++ :julia: Running tests")
                 using Pkg
-                pr = ENV["BUILDKITE_PULL_REQUEST"] != "false"
+                pr = ENV["BUILDKITE_PULL_REQUEST"] != "false" ||
+                     startswith(ENV["BUILDKITE_BRANCH"], "ci/pr-")
                 Pkg.test("oneAPI"; coverage="@" * pwd(),
                          test_args=pr ? ["!gpuarrays"] : String[])'
     agents:
