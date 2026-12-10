@@ -1322,6 +1322,104 @@ end
                              backend, patch=true) !== nothing
 end
 
+@testset "opaque constants" begin
+    # a back-end can let code pass a constant along that it cannot read
+    mod = @eval module $(gensym())
+        const greeting = "hello"
+        word(s::String) = reinterpret(UInt, ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), s))
+        @noinline forward(p::Ptr{UInt}, s::String) = (unsafe_store!(p, word(s)); return)
+        @noinline pick(flag::Bool) = flag ? "left" : "right"
+        @noinline len(s::String) = ncodeunits(s)
+
+        direct(p::Ptr{UInt}) = (unsafe_store!(p, word(greeting)); return)
+        merged(p::Ptr{UInt}, flag::Bool) = (unsafe_store!(p, word(flag ? "yes" : "no")); return)
+        passed(p::Ptr{UInt}, flag::Bool) = (forward(p, flag ? "yes" : "no"); return)
+        returned(p::Ptr{UInt}, flag::Bool) = (forward(p, pick(flag)); return)
+
+        read(p::Ptr{UInt8}, i::Int) = (unsafe_store!(p, codeunit(greeting, i)); return)
+        read_in_callee(p::Ptr{Int}, flag::Bool) =
+            (unsafe_store!(p, len(flag ? "yes" : "no!")); return)
+        read_returned(p::Ptr{Int}, flag::Bool) =
+            (unsafe_store!(p, ncodeunits(pick(flag))); return)
+    end
+    forwards = ((mod.direct, Tuple{Ptr{UInt}}), (mod.merged, Tuple{Ptr{UInt},Bool}),
+                (mod.passed, Tuple{Ptr{UInt},Bool}), (mod.returned, Tuple{Ptr{UInt},Bool}))
+    reads = ((mod.read, Tuple{Ptr{UInt8},Int}), (mod.read_in_callee, Tuple{Ptr{Int},Bool}),
+             (mod.read_returned, Tuple{Ptr{Int},Bool}))
+    # Julia 1.10 embeds the addresses itself, without relocation records to check
+    if VERSION >= v"1.11"
+        for (f, types) in forwards
+            @test PTX.code_execution(f, types; backend, patch=true,
+                                     opaque_strings=true) !== nothing
+            # not without the back-end's say-so
+            @test_throws_message(InvalidIRError,
+                                 PTX.code_execution(f, types; backend, patch=true)) do msg
+                occursin("unsupported $(GPUCompiler.UNSUPPORTED_CONSTANT) (of type String)", msg)
+            end
+        end
+        for (f, types) in reads
+            @test_throws_message(InvalidIRError,
+                                 PTX.code_execution(f, types; backend, patch=true,
+                                                    opaque_strings=true)) do msg
+                occursin("unsupported $(GPUCompiler.UNSUPPORTED_CONSTANT) (of type String)", msg)
+            end
+        end
+    end
+
+    # the uses that count as passing the value along, including ones Julia does not emit
+    job, _ = PTX.create_job(identity, (Nothing,); backend)
+    function first_read(body)
+        Context(; opaque_pointers=true) do ctx
+            ir_mod = parse(LLVM.Module, """
+                @slot = external global ptr
+                @other_slot = external global ptr
+                declare void @unknown(ptr)
+                declare i64 @llvm.objectsize.i64.p0(ptr, i1, i1, i1)
+                define internal void @variadic(i64 %n, ...) {
+                  ret void
+                }
+                define internal ptr @id(ptr %x) {
+                  ret ptr %x
+                }
+                define internal i8 @deref(ptr %x) {
+                  %byte = load i8, ptr %x
+                  ret i8 %byte
+                }
+                define void @kernel(i1 %flag, ptr %other, ptr %out) {
+                  %value = load ptr, ptr @slot
+                  $body
+                  ret void
+                }""")
+            inst = GPUCompiler.constant_read(job, LLVM.globals(ir_mod)["slot"])
+            inst === nothing ? nothing : string(inst)
+        end
+    end
+    @test first_read("%sel = select i1 %flag, ptr %value, ptr %other") === nothing
+    @test first_read("%cmp = icmp eq ptr %value, %other") === nothing
+    @test first_read("%int = ptrtoint ptr %value to i64") === nothing
+    @test first_read("store ptr %value, ptr %out") === nothing
+    @test first_read("call void @unknown(ptr %value)") === nothing
+    @test first_read("%same = call ptr @id(ptr %value)") === nothing
+    @test occursin("load i8", first_read("%byte = load i8, ptr %value"))
+    @test occursin("store i8", first_read("store i8 0, ptr %value"))
+    @test occursin("getelementptr", first_read("%gep = getelementptr i8, ptr %value, i64 8"))
+    @test occursin("load i8", first_read("%byte = call i8 @deref(ptr %value)"))
+    @test occursin("load i8", first_read("""%same = call ptr @id(ptr %value)
+                                            %byte = load i8, ptr %same"""))
+    @test occursin("load i8", first_read("""%sel = select i1 %flag, ptr %value, ptr %other
+                                            %byte = load i8, ptr %sel"""))
+    # (the slot's address can be merged with others before the value is loaded)
+    @test first_read("""%address = select i1 %flag, ptr @slot, ptr @other_slot
+                        %merged = load ptr, ptr %address
+                        store ptr %merged, ptr %out""") === nothing
+    @test occursin("load i8", first_read("""%address = select i1 %flag, ptr @slot, ptr @other_slot
+                                            %merged = load ptr, ptr %address
+                                            %byte = load i8, ptr %merged"""))
+    @test occursin("@variadic", first_read("call void (i64, ...) @variadic(i64 1, ptr %value)"))
+    @test occursin("@llvm.objectsize", first_read(
+        "%size = call i64 @llvm.objectsize.i64.p0(ptr %value, i1 0, i1 0, i1 0)"))
+end
+
 @testset "atomic validation" begin
     # atomics in Julia code are reported with the frame that performs them.
     # emit the atomic directly, as Julia's own intrinsics lower to a CAS loop calling `+`
