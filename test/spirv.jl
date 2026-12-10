@@ -83,6 +83,96 @@ end
     end
 end
 
+@testset "kernel parameter budget" begin
+    mod = @eval module $(gensym())
+        const T = NTuple{64,Float32}
+
+        # Julia guards loads from a field of a field with a null check of its address
+        struct Vec
+            ptr::Core.LLVMPtr{Int,1}
+            len::Int
+        end
+        Base.length(v::Vec) = v.len
+        Base.getindex(v::Vec, i::Int) = unsafe_load(v.ptr, i)
+        struct Segments
+            offsets::Vec
+            pad::NTuple{40,Int}
+        end
+        function search(s::Segments, i::Int, out::Ptr{Int})
+            lo, hi = 1, length(s.offsets)
+            @inbounds while lo < hi
+                mid = (lo + hi) >> 1
+                s.offsets[mid] < i ? (lo = mid + 1) : (hi = mid)
+            end
+            unsafe_store!(out, lo)
+            return
+        end
+
+        function kernel(t::T, i::Int, out::Ptr{Float32})
+            unsafe_store!(out, @inbounds t[i])
+            return
+        end
+
+        # Julia's references are private memory here, unless they are generic pointers, so a
+        # function that isn't inlined can't take a pointer to global memory, and the kernel
+        # copies the argument
+        @noinline child(t, i) = @inbounds t[i]
+        function noinline(t::T, u::NTuple{32,Float32}, i::Int, out::Ptr{Float32})
+            unsafe_store!(out, child(t, i) + @inbounds u[i])
+            return
+        end
+
+        # of equally large arguments, the one that doesn't need a copy is spilled first
+        function tie(t::T, u::T, i::Int, out::Ptr{Float32})
+            unsafe_store!(out, child(t, i) + @inbounds u[i])
+            return
+        end
+    end
+    (; ParamSpillPlan, SpilledParam, ParamBudgetError) = GPUCompiler
+    T = mod.T
+    plan(f, tt; kwargs...) = SPIRV.code_execution(f, tt; backend, kwargs...)[2].param_spill
+
+    tt = Tuple{T,Int,Ptr{Float32}}
+    @test plan(mod.kernel, tt; kernel_param_budget=272) ==
+          ParamSpillPlan(SpilledParam[], 272)
+    @test plan(mod.kernel, tt; kernel_param_budget=271) ==
+          ParamSpillPlan([SpilledParam(2, 256, 4, false)], 24)
+    @test @filecheck begin
+        @check_label "define spir_kernel void @_Z6kernel"
+        @check_same cond=opaque_ptrs "(ptr addrspace(1) {{.*}}readonly align 4 {{.*}}dereferenceable(256)"
+        @check_same cond=typed_ptrs "([64 x float] addrspace(1)* {{.*}}readonly align 4 {{.*}}dereferenceable(256)"
+        @check_not "alloca"
+        @check "load {{.*}}addrspace(1)"
+        SPIRV.code_llvm(mod.kernel, tt; backend, kernel=true, kernel_param_budget=271)
+    end
+
+    tt = Tuple{T,NTuple{32,Float32},Int,Ptr{Float32}}
+    @test plan(mod.noinline, tt; kernel_param_budget=200) ==
+          ParamSpillPlan([SpilledParam(2, 256, 4, true)], 152)
+    @test @filecheck begin
+        @check_label "define spir_kernel void @_Z8noinline"
+        @check_same cond=opaque_ptrs "(ptr addrspace(1) {{.*}}readonly align 4 {{.*}}dereferenceable(256) %"
+        @check_same cond=typed_ptrs "([64 x float] addrspace(1)* {{.*}}readonly align 4 {{.*}}dereferenceable(256) %"
+        @check "alloca [64 x float], align 4"
+        @check "call void @llvm.memcpy.p0{{.*}}.p1{{.*}}i64 256, i1 false)"
+        SPIRV.code_llvm(mod.noinline, tt; backend, kernel=true, kernel_param_budget=200,
+                        optimize=false)
+    end
+    @test plan(mod.tie, Tuple{T,T,Int,Ptr{Float32}}; kernel_param_budget=300) ==
+          ParamSpillPlan([SpilledParam(3, 256, 4, false)], 280)
+
+    # with generic pointers (which need opaque pointers), the function can take a pointer to
+    # the argument in global memory
+    @test plan(mod.noinline, tt; kernel_param_budget=200, supports_generic_pointers=true) ==
+          ParamSpillPlan([SpilledParam(2, 256, 4, typed_ptrs)], 152)
+    # all arguments, but not enough
+    @test_throws ParamBudgetError plan(mod.noinline, tt; kernel_param_budget=20)
+
+    # comparing the pointer against null
+    @test plan(mod.search, Tuple{mod.Segments,Int,Ptr{Int}}; kernel_param_budget=100) ==
+          ParamSpillPlan([SpilledParam(2, 336, 8, false)], 24)
+end
+
 @testset "generic pointers" begin
     mod = @eval module $(gensym())
         # (without bounds checks, which would get the function inlined)
@@ -132,6 +222,22 @@ end
             @check_not "load float, ptr addrspace(4)"
             SPIRV.code_llvm(mod.checked_kernel, Tuple{Core.LLVMPtr{Float32,1},Int}; backend,
                             kernel=true, dump_module=true, supports_generic_pointers=true)
+        end
+
+        # a function that isn't inlined, taking both a stack slot and an argument passed
+        # through memory
+        @test SPIRV.code_execution(mod.kernel, tt; backend, supports_generic_pointers=true,
+                                   kernel_param_budget=100)[2].param_spill ==
+              GPUCompiler.ParamSpillPlan([GPUCompiler.SpilledParam(3, 256, 4, false)], 24)
+        @test @filecheck begin
+            @check_label "define spir_kernel void @_Z6kernel"
+            @check_not "memcpy"
+            @check "[[GLOBAL:%[0-9]+]] = addrspacecast ptr addrspace(1) {{%.*}} to ptr addrspace(4)"
+            @check "call fastcc float @{{(julia|j)_child_[0-9]+}}(ptr addrspace(4) {{.*}}[[GLOBAL]],"
+            @check "[[STACK:%[0-9]+]] = addrspacecast ptr {{%.*}} to ptr addrspace(4)"
+            @check "call fastcc float @{{(julia|j)_child_[0-9]+}}(ptr addrspace(4) {{.*}}[[STACK]],"
+            SPIRV.code_llvm(mod.kernel, tt; backend, kernel=true, kernel_param_budget=100,
+                            supports_generic_pointers=true)
         end
     end
 
@@ -243,6 +349,22 @@ end
             %g = addrspacecast ptr addrspace(1) @global to ptr addrspace(4)
             call void @callee(ptr addrspace(4) %g)""") ==
               ["conversion of a reference that may not point to private memory to a pointer to private memory (e.g. a `Ptr`)"]
+
+        # without optimization, references remain in Julia's address spaces, so the argument
+        # is copied
+        mod_noinline = @eval module $(gensym())
+            @noinline child(t, i) = @inbounds t[i]
+            kernel(t::NTuple{64,Float32}, i::Int, out::Ptr{Float32}) =
+                (unsafe_store!(out, child(t, i)); return)
+        end
+        job_unopt, _ = SPIRV.create_job(mod_noinline.kernel,
+                                        Tuple{NTuple{64,Float32},Int,Ptr{Float32}};
+                                        backend, kernel=true, supports_generic_pointers=true,
+                                        optimize=false, validate=false,
+                                        kernel_param_budget=100)
+        @test JuliaContext() do ctx
+            GPUCompiler.compile(:llvm, job_unopt)[2].param_spill
+        end == GPUCompiler.ParamSpillPlan([GPUCompiler.SpilledParam(2, 256, 4, true)], 24)
 
         # what the remapping changes besides instructions
         @test @filecheck begin

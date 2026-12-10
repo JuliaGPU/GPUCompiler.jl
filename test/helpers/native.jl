@@ -12,10 +12,13 @@ struct CompilerParams <: AbstractCompilerParams
     entry_safepoint::Bool
     method_table
     relocations::Symbol
+    # whether functions may get pointers to spilled arguments in global memory (see
+    # `param_spill_generic_casts`), to test the other case like on SPIR-V
+    spill_casts::Bool
 
     CompilerParams(entry_safepoint::Bool=false, method_table=test_method_table,
-                   relocations::Symbol=:bake) =
-        new(entry_safepoint, method_table, relocations)
+                   relocations::Symbol=:bake, spill_casts::Bool=true) =
+        new(entry_safepoint, method_table, relocations, spill_casts)
 end
 
 module Runtime end
@@ -30,6 +33,8 @@ GPUCompiler.method_tables(@nospecialize(job::NativeCompilerJob)) =
         mt isa Tuple ? mt : (mt,)
     end
 GPUCompiler.can_safepoint(@nospecialize(job::NativeCompilerJob)) = job.config.params.entry_safepoint
+GPUCompiler.param_spill_generic_casts(@nospecialize(job::NativeCompilerJob), as::Int) =
+    job.config.params.spill_casts
 
 # Every mode ends up in an ORC JIT: `patch` emits definitions for `load` to write after adding
 # the object, while `table` delivers the words as run-time data, reached through the single
@@ -78,11 +83,12 @@ end
 
 function create_job(@nospecialize(func), @nospecialize(types);
                     entry_safepoint::Bool=false, method_table=test_method_table,
-                    relocations::Symbol=:bake, jlruntime::Bool=true, kwargs...)
+                    relocations::Symbol=:bake, jlruntime::Bool=true,
+                    spill_casts::Bool=true, kwargs...)
     config_kwargs, kwargs = GPUToolbox.partition_kwargs(kwargs, GPUCompiler.CONFIG_KWARGS)
     source = methodinstance(typeof(func), Base.to_tuple_type(types), Base.get_world_counter())
     target = NativeCompilerTarget(;jlruntime)
-    params = CompilerParams(entry_safepoint, method_table, relocations)
+    params = CompilerParams(entry_safepoint, method_table, relocations, spill_casts)
     config = CompilerConfig(target, params; kernel=false, config_kwargs...)
     CompilerJob(source, config), kwargs
 end
