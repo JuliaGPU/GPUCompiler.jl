@@ -129,14 +129,40 @@ end
 
 const IRError = Tuple{String, StackTraces.StackTrace, Any} # kind, bt, meta
 
+# for errors whose backtrace ends at a function with several call sites, the paths of calls
+# into that function (see `record_callers!`)
+const IRCallers = Dict{IRError,Vector{StackTraces.StackTrace}}
+
 struct InvalidIRError <: Exception
     job::CompilerJob
     errors::Vector{IRError}
     # the Julia code that errors were traced back to (see `explain_error`)
     explanations::Dict{IRError,Any}
+    callers::IRCallers
 end
 InvalidIRError(job::CompilerJob, errors::Vector{IRError}) =
     InvalidIRError(job, errors, Dict{IRError,Any}())
+InvalidIRError(job::CompilerJob, errors, explanations) =
+    InvalidIRError(job, errors, explanations, IRCallers())
+
+# how many paths into a function with several call sites to show
+const MAX_CALLERS = 4
+
+# Record the calls through which `error`, raised for `inst`, can be reached, if its backtrace
+# ends at a function with several call sites. Only possible while the module is alive.
+function record_callers!(callers::IRCallers, error::IRError, inst::LLVM.Instruction)
+    f = trace!(StackTraces.StackFrame[], inst)
+    f === nothing && return callers
+    # one more than is shown, to tell whether there are more
+    chains = caller_chains(f, MAX_CALLERS + 1)
+    isempty(chains) && return callers
+    # identical errors raised for different instructions are reported once
+    if haskey(callers, error)
+        chains = normalize_chains!(vcat(callers[error], chains), MAX_CALLERS + 1)
+    end
+    callers[error] = chains
+    return callers
+end
 
 const RUNTIME_FUNCTION = "call to the Julia runtime"
 const UNKNOWN_FUNCTION = "call to an unknown function"
@@ -182,7 +208,24 @@ function show_reason(io::IO, err::InvalidIRError, error::IRError)
             print(io, "\nJulia code (one of): ", join(code, "; "))
         end
     end
-    Base.show_backtrace(io, bt)
+    chains = get(err.callers, error, nothing)
+    if chains === nothing
+        Base.show_backtrace(io, bt)
+    else
+        marker = Symbol("multiple call sites")
+        Base.show_backtrace(io, filter(frame -> frame.func !== marker, bt))
+        # each path continues the backtrace above (unnumbered, as Base's numbering of
+        # repeated frames differs between Julia versions)
+        print(io, length(chains) == 1 ? "\nCalled from:" : "\nCalled from several places:")
+        for (i, chain) in enumerate(chains[1:min(end, MAX_CALLERS)])
+            i > 1 && print(io, "\nor")
+            for frame in chain
+                print(io, "\n  ", frame.func, "\n   @ ",
+                      Base.contractuser(String(frame.file)), ":", frame.line)
+            end
+        end
+        length(chains) > MAX_CALLERS && print(io, "\nor elsewhere")
+    end
 end
 
 # Calls that codegen emits into Julia's runtime support on its own, e.g., for exception
@@ -285,30 +328,31 @@ function check_ir(job, mod::LLVM.Module, relocs::Relocations=Relocations(); comp
             explanation === nothing || (explanations[error] = explanation)
         end
     end
-    errors = check_ir!(job, IRError[], mod, relocs, explain)
+    callers = IRCallers()
+    errors = check_ir!(job, IRError[], mod, relocs, explain, callers)
     unique!(errors)
     if !isempty(errors)
-        throw(InvalidIRError(job, errors, explanations))
+        throw(InvalidIRError(job, errors, explanations, callers))
     end
 
     return
 end
 
 function check_ir!(job, errors::Vector{IRError}, mod::LLVM.Module, relocs::Relocations,
-                   explain=nothing)
+                   explain=nothing, callers::IRCallers=IRCallers())
     for f in mod.functions
-        check_ir!(job, errors, f, relocs, explain)
+        check_ir!(job, errors, f, relocs, explain, callers)
     end
-    check_constants!(job, errors, mod, relocs)
+    check_constants!(job, errors, mod, relocs, callers)
 
     # custom validation
-    append!(errors, validate_ir(job, mod))
+    append!(errors, validate_ir(job, mod, callers))
 
     return errors
 end
 
 function check_ir!(job, errors::Vector{IRError}, f::LLVM.Function, relocs::Relocations,
-                   explain=nothing)
+                   explain=nothing, callers::IRCallers=IRCallers())
     dl = f.parent.datalayout
     for bb in f.blocks, inst in bb.instructions
         nerrors = length(errors)
@@ -327,10 +371,9 @@ function check_ir!(job, errors::Vector{IRError}, f::LLVM.Function, relocs::Reloc
                 push!(errors, (global_access_error(job, gr), backtrace(inst), gr))
             end
         end
-        if explain !== nothing
-            for i in nerrors+1:length(errors)
-                explain(inst, errors[i])
-            end
+        for i in nerrors+1:length(errors)
+            record_callers!(callers, errors[i], inst)
+            explain === nothing || explain(inst, errors[i])
         end
     end
 
@@ -346,7 +389,8 @@ end
 is_device_constant(@nospecialize(value)) = isbits(value) || value isa Symbol || value isa Type
 
 function check_constants!(@nospecialize(job::CompilerJob), errors::Vector{IRError},
-                          mod::LLVM.Module, relocs::Relocations)
+                          mod::LLVM.Module, relocs::Relocations,
+                          callers::IRCallers=IRCallers())
     uses_julia_runtime(job) && return errors
     for rec in relocs.records
         rec.kind === SlotSite && rec.target isa JuliaValueRef || continue
@@ -358,7 +402,9 @@ function check_constants!(@nospecialize(job::CompilerJob), errors::Vector{IRErro
         gv === nothing && continue
         inst = constant_use(job, gv)
         inst === nothing && continue
-        push!(errors, (UNSUPPORTED_CONSTANT, backtrace(inst), typeof(value)))
+        error = (UNSUPPORTED_CONSTANT, backtrace(inst), typeof(value))
+        push!(errors, error)
+        record_callers!(callers, error, inst)
     end
     return errors
 end
@@ -849,7 +895,8 @@ function describe_call(src::CodeInfo, mi::MethodInstance, pc::Int, @nospecialize
 end
 
 # helper function to check for illegal values in an LLVM module
-function check_ir_values(mod::LLVM.Module, predicate, msg="value")
+function check_ir_values(mod::LLVM.Module, predicate, msg="value";
+                         callers::IRCallers=IRCallers())
     errors = IRError[]
     for fun in mod.functions, bb in fun.blocks, inst in bb.instructions
         if predicate(inst) || any(predicate, inst.operands)
@@ -857,11 +904,13 @@ function check_ir_values(mod::LLVM.Module, predicate, msg="value")
             # snapshot to a string: the error may outlive the module, and showing a
             # disposed LLVM value segfaults
             push!(errors, (msg, bt, string(inst)))
+            record_callers!(callers, errors[end], inst)
         end
     end
     return errors
 end
 ## shorthand to check for illegal value types
-function check_ir_values(mod::LLVM.Module, T_bad::LLVMType)
-    check_ir_values(mod, val -> val.value_type == T_bad, "use of $(string(T_bad)) value")
+function check_ir_values(mod::LLVM.Module, T_bad::LLVMType; callers::IRCallers=IRCallers())
+    check_ir_values(mod, val -> val.value_type == T_bad, "use of $(string(T_bad)) value";
+                    callers)
 end
