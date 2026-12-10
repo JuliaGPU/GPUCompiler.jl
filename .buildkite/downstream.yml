@@ -154,6 +154,9 @@ steps:
     soft_fail:
       - exit_status: 3
 
+  # OpenCL.jl tests every OpenCL device it finds, which on the CUDA agents includes their
+  # NVIDIA GPUs and takes the job past its time limit. Test PoCL only; OpenCL.jl's own CI
+  # covers NVIDIA's OpenCL driver.
   - label: "OpenCL.jl"
     plugins:
       - JuliaCI/julia#v1:
@@ -169,7 +172,8 @@ steps:
 
        julia -e 'println("+++ :julia: Running tests")
                 using Pkg
-                Pkg.test("OpenCL"; coverage="@" * pwd())'
+                Pkg.test("OpenCL"; coverage="@" * pwd(),
+                         test_args=`--platform=pocl`)'
     agents:
       queue: "cuda"
     if_changed:
