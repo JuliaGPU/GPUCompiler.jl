@@ -705,7 +705,9 @@ else
     # integrated one. Returns `nothing` (no integrated CI to hand back; the caller
     # fetches via `code_cache(interp)`).
     function drive_inference!(interp::CC.AbstractInterpreter, mi::MethodInstance)
-        src = CC.typeinf_ext_toplevel(interp, mi)
+        src = untracked_inference() do
+            CC.typeinf_ext_toplevel(interp, mi)
+        end
         @assert src !== nothing "Inference of $mi failed"
 
         # For const-return CIs the inference result wasn't recorded — set it from the

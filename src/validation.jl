@@ -8,7 +8,9 @@ function typeinf_type(mi::MethodInstance; interp::CC.AbstractInterpreter)
     else
         # Julia 1.10: only the 4-arg form exists; reconstruct it from the MI.
         method = mi.def::Method
-        rt = Core.Compiler.typeinf_type(interp, method, mi.specTypes, mi.sparam_vals)
+        rt = untracked_inference() do
+            Core.Compiler.typeinf_type(interp, method, mi.specTypes, mi.sparam_vals)
+        end
     end
     return something(rt, Any)
 end

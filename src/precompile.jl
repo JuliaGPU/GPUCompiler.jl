@@ -71,9 +71,17 @@ import REPL
         source = methodinstance(typeof(precompile_module.kernel), tt)
         job = CompilerJob(source, config)
 
-        JuliaContext() do ctx
-            _, meta = GPUCompiler.compile(:asm, job)
-            dispose(meta.ir)
+        try
+            JuliaContext() do ctx
+                _, meta = GPUCompiler.compile(:asm, job)
+                dispose(meta.ir)
+            end
+        finally
+            @static if !HAS_INTEGRATED_CACHE
+                # this package's image contains its globals, and Julia 1.10 inserts every
+                # CodeInstance of an image in the native cache when loading it
+                reset_code_caches!()
+            end
         end
     end
 end

@@ -102,7 +102,7 @@ function __init__()
 
     @static if !HAS_INTEGRATED_CACHE
         # CodeInstances created by GPUCompiler's precompile workload are process-local.
-        empty!(GLOBAL_CI_CACHES)
+        reset_code_caches!()
     end
 
     @static if ENABLE_TRACY

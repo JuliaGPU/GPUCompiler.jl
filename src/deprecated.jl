@@ -68,9 +68,14 @@ function get_code_cache(@nospecialize(job::CompilerJob))
 end
 
 # Invalidation: keep `max_world` honest when callees in a CI's edge graph change.
-struct CodeCacheCallback
-    cache::CodeCache
+
+# the caches to invalidate (see `CodeCacheCallback` on Julia 1.10)
+mutable struct CodeCacheRegistry
+    # replaced when adding a cache, so that the callback can iterate without taking a lock
+    @atomic caches::Vector{CodeCache}
 end
+const INVALIDATED_CODE_CACHES = CodeCacheRegistry(CodeCache[])
+const INVALIDATED_CODE_CACHES_LOCK = ReentrantLock()
 
 function CC.setindex!(cache::CodeCache, ci::CodeInstance, mi::MethodInstance)
     add_codecache_callback!(cache, mi)
@@ -79,6 +84,10 @@ function CC.setindex!(cache::CodeCache, ci::CodeInstance, mi::MethodInstance)
 end
 
 @static if VERSION ≥ v"1.11.0-DEV.798"
+
+struct CodeCacheCallback
+    cache::CodeCache
+end
 
 function add_codecache_callback!(cache::CodeCache, mi::MethodInstance)
     callback = CodeCacheCallback(cache)
@@ -102,8 +111,25 @@ end
 
 else
 
+# Julia 1.10 serializes the `callbacks` of the method instances a package owns into its
+# image, with everything they reference, and on loading that image inserts every
+# CodeInstance it contains into the native cache. A callback that references a `CodeCache`
+# would thus make the device code a package compiled while precompiling run on the host
+# (JuliaGPU/KernelAbstractions.jl#1008). So the callback is a singleton, and finds the
+# caches to invalidate in a registry that only exists in this session.
+struct CodeCacheCallback end
+
 function add_codecache_callback!(cache::CodeCache, mi::MethodInstance)
-    callback = CodeCacheCallback(cache)
+    if !any(registered -> registered === cache, @atomic INVALIDATED_CODE_CACHES.caches)
+        Base.@lock INVALIDATED_CODE_CACHES_LOCK begin
+            caches = @atomic INVALIDATED_CODE_CACHES.caches
+            if !any(registered -> registered === cache, caches)
+                @atomic INVALIDATED_CODE_CACHES.caches = push!(copy(caches), cache)
+            end
+        end
+    end
+
+    callback = CodeCacheCallback()
     if !isdefined(mi, :callbacks)
         mi.callbacks = Any[callback]
     elseif !in(callback, mi.callbacks)
@@ -114,8 +140,9 @@ function (callback::CodeCacheCallback)(replaced::MethodInstance, max_world::UInt
                                        seen::Set{MethodInstance}=Set{MethodInstance}())
     push!(seen, replaced)
 
-    cis = get(callback.cache.dict, replaced, nothing)
-    if cis !== nothing
+    for cache in @atomic INVALIDATED_CODE_CACHES.caches
+        cis = get(cache.dict, replaced, nothing)
+        cis === nothing && continue
         for ci in cis
             if ci.max_world == ~0 % Csize_t
                 @assert ci.min_world - 1 <= max_world "attempting to set illogical constraints"
@@ -148,6 +175,56 @@ function (callback::CodeCacheCallback)(replaced::MethodInstance, max_world::UInt
 end
 
 end
+
+# Forget the device code of this session, and what refers to it. Globals of GPUCompiler end
+# up in its own package image, so this is also needed after its precompilation workload.
+function reset_code_caches!()
+    Base.@lock GLOBAL_CI_CACHES_LOCK empty!(GLOBAL_CI_CACHES)
+    Base.@lock INVALIDATED_CODE_CACHES_LOCK begin
+        @atomic INVALIDATED_CODE_CACHES.caches = CodeCache[]
+    end
+    Base.@lock session_results_lock empty!(session_results_cache)
+    return
+end
+
+
+## 1.10 inference tracking
+
+# While precompiling a package, Julia 1.10 records every CodeInstance that inference caches
+# (`Core.Compiler.newly_inferred`), whichever interpreter it is for, and saves the ones
+# for methods of other packages that the precompiled package calls. Loading the image
+# inserts those in the native cache, so device code, inferred with a back-end's method
+# overlays, would replace the host's (JuliaGPU/KernelAbstractions.jl#1008).
+#
+# So forget what `f`, which infers device code, has recorded, except for host code: the
+# compiler itself may be compiled for the first time here, and should be precompiled.
+# Host code is what the native cache knows, which doesn't depend on the interpreter and its
+# cache, so this also works for the interpreters of back-ends.
+#
+# NOTE: Julia appends to that list under a lock we cannot take. Other tasks rarely infer
+#       code while a package is being precompiled, though.
+function untracked_inference(f)
+    CC.track_newly_inferred.x || return f()
+    recorded = length(CC.newly_inferred)
+    try
+        return f()
+    finally
+        for i in length(CC.newly_inferred):-1:(recorded + 1)
+            in_native_cache(CC.newly_inferred[i]) || deleteat!(CC.newly_inferred, i)
+        end
+    end
+end
+
+function in_native_cache(ci::CodeInstance)
+    mi = ci.def
+    cached = isdefined(mi, :cache) ? mi.cache : nothing
+    while cached !== nothing
+        cached === ci && return true
+        cached = isdefined(cached, :next) ? cached.next : nothing
+    end
+    return false
+end
+
 
 ## 1.10 cache view interface
 
@@ -241,6 +318,10 @@ function cached_results(::Type{V}, job::CompilerJob) where {V}
     ci === nothing && return nothing
     return session_results(V, ci, job.config)
 end
+
+else
+
+@inline untracked_inference(f) = f()
 
 end # !HAS_INTEGRATED_CACHE
 

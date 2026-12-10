@@ -201,7 +201,9 @@ function code_typed(@nospecialize(job::CompilerJob); interactive::Bool=false, kw
     if interactive
         descend(job.source; warntype=false, interp, kwargs...)
     else
-        code_typed_by_mi(job.source; interp, kwargs...)
+        untracked_inference() do
+            code_typed_by_mi(job.source; interp, kwargs...)
+        end
     end
 end
 
@@ -211,7 +213,9 @@ function code_warntype(io::IO, @nospecialize(job::CompilerJob); interactive::Boo
         @assert io == stdout
         descend(job.source; warntype=true, interp, kwargs...)
     else
-        code_warntype_by_mi(io, job.source; interp, kwargs...)
+        untracked_inference() do
+            code_warntype_by_mi(io, job.source; interp, kwargs...)
+        end
     end
 end
 code_warntype(@nospecialize(job::CompilerJob); kwargs...) = code_warntype(stdout, job; kwargs...)
