@@ -507,6 +507,11 @@ end
 # tables, and adding an overlay later does not invalidate it (JuliaGPU/GPUCompiler.jl#207).
 # Record that dependency for every method lookup when inference finishes a function.
 #
+# Only from Julia 1.12 on. Before, Julia keeps these backedges in a list per method table,
+# which it scans linearly on every insertion. With one per call per table, the lists grow
+# with all code compiled with the table, making compilation quadratic. There, adding an
+# overlay does not invalidate code that called the method it overrides.
+#
 # All such dependencies are recorded by `record_overlay_lookup!`. They are a stopgap, as
 # Julia's developers haven't settled how code that is inferred with overlay tables should
 # depend on them. Either Julia records and validates the lookups in overlay tables itself
@@ -589,7 +594,7 @@ end
 else
 
 # Make code with edges `edges` depend on no method being added for `sig` to the overlay
-# tables `tables`.
+# tables `tables`. (Only used for the few lookups of binding overlay declarations.)
 #
 # Before 1.12, such a missing-method edge is a `(mt, sig)` pair, and its backedge is kept in
 # that table, so we need one for every overlay table.
@@ -605,48 +610,6 @@ function record_overlay_lookup!(edges::Vector{Any}, @nospecialize(sig), tables::
         exists || push!(edges, mt, sig)
     end
     return
-end
-
-function add_overlay_dependencies!(edges::Vector{Any}, tables::Tuple)
-    sigs = Any[]
-    i = 1
-    while i <= length(edges)
-        item = edges[i]
-        if item isa MethodInstance
-            push!(sigs, item.specTypes)
-            i += 1
-        elseif item isa Core.MethodTable    # a missing-method edge
-            push!(sigs, edges[i+1])
-            i += 2
-        else                                # an `invoke` signature and its target
-            push!(sigs, item)
-            i += 2
-        end
-    end
-    for sig in sigs
-        record_overlay_lookup!(edges, sig, tables)
-    end
-    return
-end
-
-@static if hasmethod(CC.finish!, Tuple{CC.AbstractInterpreter, CC.InferenceState})
-    # 1.11: backedges are stored when finishing the frame, after optimization
-    function CC.finish!(interp::GPUInterpreter, caller::CC.InferenceState)
-        tables = overlay_tables(interp.method_table_view)
-        tables === nothing || isempty(tables) ||
-            add_overlay_dependencies!(caller.stmt_edges[1], tables)
-        return @invoke CC.finish!(interp::CC.AbstractInterpreter, caller::CC.InferenceState)
-    end
-else
-    # 1.10: backedges are stored after optimization without a hook in between, so add them
-    #       to the frame's edges as soon as they are collected
-    function CC.finish(me::CC.InferenceState, interp::GPUInterpreter)
-        ret = @invoke CC.finish(me::CC.InferenceState, interp::CC.AbstractInterpreter)
-        tables = overlay_tables(interp.method_table_view)
-        tables === nothing || isempty(tables) ||
-            add_overlay_dependencies!(me.stmt_edges[1]::Vector{Any}, tables)
-        return ret
-    end
 end
 
 end
