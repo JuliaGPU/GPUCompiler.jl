@@ -351,6 +351,14 @@ function finish_ir!(@nospecialize(job::CompilerJob{PTXCompilerTarget}), mod::LLV
     # PTX has no atomics on the stack, and NVPTX doesn't legalize them
     lower_local_atomics!(mod)
 
+    if job.config.kernel
+        # functions that aren't inlined get a generic pointer to a parameter (`cvta.param`),
+        # which NVPTX supports from sm_70 with PTX ISA 7.7
+        target = job.config.target
+        calls = target.backend === :nvvm || (target.cap >= v"7.0" && target.ptx >= v"7.7")
+        entry = read_byval_in_place!(job, mod, entry; calls)
+    end
+
     return entry
 end
 
