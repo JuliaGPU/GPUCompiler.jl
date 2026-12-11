@@ -3627,33 +3627,28 @@ end
         Base.Experimental.@MethodTable(method_table)
 
         kernel() = child()
+        other_kernel() = child()
         @inline child() = 0
     end
-
-    @test @filecheck begin
-        @check_label "@julia_kernel"
-        @check "ret i64 0"
-        Native.code_llvm(mod.kernel, Tuple{}; mod.method_table)
+    function check(kernel, ret)
+        ir = sprint(io -> Native.code_llvm(io, kernel, Tuple{}; mod.method_table))
+        return occursin("ret i64 $ret", ir)
     end
 
-    # adding an overlay invalidates code that called the method it overrides
+    @test check(mod.kernel, 0)
+
+    # adding an overlay invalidates code that called the method it overrides (1.12+)
     @eval mod Base.Experimental.@overlay method_table child() = 1
-    @test @filecheck begin
-        @check_label "@julia_kernel"
-        @check "ret i64 1"
-        Native.code_llvm(mod.kernel, Tuple{}; mod.method_table)
-    end
+    VERSION >= v"1.12-" && @test check(mod.kernel, 1)
+    @test check(mod.other_kernel, 1)
 
     # ... as does redefining it
     @eval mod Base.Experimental.@overlay method_table child() = 2
-    @test @filecheck begin
-        @check_label "@julia_kernel"
-        @check "ret i64 2"
-        Native.code_llvm(mod.kernel, Tuple{}; mod.method_table)
-    end
+    VERSION >= v"1.12-" && @test check(mod.kernel, 2)
+    @test check(mod.other_kernel, 2)
 end
 
-@testset "overrides invalidation" begin
+VERSION >= v"1.12-" && @testset "overrides invalidation" begin
     # a back-end that caches results with the code
     mod = @eval module $(gensym())
         Base.Experimental.@MethodTable(method_table)
@@ -3703,6 +3698,31 @@ end
     @test occursin("ret i64 0", cached_llvm(mod.applicable_kernel; method_table=tables))
     @eval mod Base.Experimental.@overlay other_method_table probe(x::Int) = nothing
     @test occursin("ret i64 1", cached_llvm(mod.applicable_kernel; method_table=tables))
+end
+
+VERSION < v"1.12-" && @testset "overlay tables' backedges" begin
+    # every insertion scans a table's backedges, so they shouldn't grow with the amount of
+    # code compiled with the table (from 1.12 on, these edges are kept elsewhere)
+    mod = @eval module $(gensym())
+        Base.Experimental.@MethodTable(method_table)
+        Base.Experimental.@MethodTable(other_method_table)
+        child(x) = x + 1
+    end
+    tables = (mod.method_table, mod.other_method_table)
+    backedges(mt) = isdefined(mt, :backedges) ? length(mt.backedges) : 0
+    function compile(i)
+        kernel = @eval mod () -> child($i) * 2
+        JuliaContext() do ctx
+            GPUCompiler.compile(:llvm, Native.create_job(kernel, (); method_table=tables)[1])
+        end
+    end
+
+    compile(1)
+    counts = map(backedges, tables)
+    for i in 2:4
+        compile(i)
+    end
+    @test map(backedges, tables) == counts
 end
 
 @testset "shared method table" begin
