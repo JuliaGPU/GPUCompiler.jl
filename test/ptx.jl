@@ -600,6 +600,93 @@ end
     end
 end
 
+@testset "aggregate kernel arguments" begin
+    mod = @eval module $(gensym())
+        const T = NTuple{64,Float32}
+        index(t::T, i::Int, out::Ptr{Float32}) = (unsafe_store!(out, @inbounds t[i]); return)
+        index2(a::T, b::T, i::Int, j::Int, out::Ptr{Float32}) =
+            (unsafe_store!(out, @inbounds a[i] + b[j]); return)
+
+        @noinline child(t, i) = @inbounds t[i]
+        noinline(t::T, i::Int, out::Ptr{Float32}) = (unsafe_store!(out, child(t, i)); return)
+
+        # with padding
+        struct Padded
+            flag::Bool
+            values::NTuple{16,Float64}
+        end
+        padded(p::Padded, i::Int, out::Ptr{Float64}) =
+            (unsafe_store!(out, p.flag ? @inbounds(p.values[i]) : 0.0); return)
+
+        struct Buffer
+            ptr::Core.LLVMPtr{Float32,1}
+            len::Int
+        end
+
+        # choosing between arguments (#92)
+        function choose(a::Buffer, b::Buffer, first::Bool, i::Int)
+            buf = first ? a : b
+            unsafe_store!(buf.ptr, 0f0, i)
+            return
+        end
+
+        # swapping arguments in a loop
+        function pingpong(a::Buffer, b::Buffer, n::Int, i::Int)
+            src, dst = a, b
+            for _ in 1:n
+                unsafe_store!(dst.ptr, unsafe_load(src.ptr, i) * 2f0, i)
+                src, dst = dst, src
+            end
+            return
+        end
+    end
+    tt = Tuple{mod.T,Int,Ptr{Float32}}
+
+    if :NVPTX in LLVM.backends()
+        # indexing an argument dynamically reads it in place, without copying it to the
+        # stack (JuliaGPU/CUDA.jl#215)
+        @test @filecheck begin
+            @check_label ".entry _Z5index"
+            @check_not ".local"
+            @check "ld.param.{{.*}}[%rd"
+            @check_not ".local"
+            PTX.code_native(mod.index, tt; backend, kernel=true)
+        end
+        @test @filecheck begin
+            @check_label ".entry _Z6index2"
+            @check_not ".local"
+            PTX.code_native(mod.index2, Tuple{mod.T,mod.T,Int,Int,Ptr{Float32}}; backend,
+                            kernel=true)
+        end
+        @test @filecheck begin
+            @check_label ".entry _Z6padded"
+            @check_not ".local"
+            PTX.code_native(mod.padded, Tuple{mod.Padded,Int,Ptr{Float64}}; backend,
+                            kernel=true)
+        end
+
+        # functions that aren't inlined get a pointer to the argument (with PTX ISA 7.7+)
+        @test @filecheck begin
+            @check_label ".entry _Z8noinline"
+            @check_not ".local"
+            @check "cvta.param"
+            @check_not ".local"
+            @check "call{{.*}}child"
+            PTX.code_native(mod.noinline, tt; backend, kernel=true, ptx=v"7.8",
+                            dump_module=true)
+        end
+
+        # arguments that are chosen between or swapped aren't copied to the stack either
+        for (f, tt) in ((mod.choose, Tuple{mod.Buffer,mod.Buffer,Bool,Int}),
+                        (mod.pingpong, Tuple{mod.Buffer,mod.Buffer,Int,Int}))
+            @test @filecheck begin
+                @check_not ".local"
+                PTX.code_native(f, tt; backend, kernel=true)
+            end
+        end
+    end
+end
+
 @testset "calling convention" begin
     @test @filecheck PTX.code_llvm(Tuple{}; backend, dump_module=true) do
         @check_not "ptx_kernel"

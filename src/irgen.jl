@@ -851,6 +851,331 @@ function strip_julia_const_region_metadata_from_derived_uses!(root)
 end
 
 
+# reading arguments in place
+#
+# `lower_byval` copies every aggregate argument of a kernel to the stack, which is what the
+# optimizer handles best. it removes those copies, except where the kernel indexes the
+# argument dynamically or passes it to a function that isn't inlined. there, every thread
+# keeps a copy of the whole argument in local memory (JuliaGPU/CUDA.jl#215). after
+# optimization, pass the arguments whose remaining copies the kernel only reads `byval`
+# again, and read those copies from the argument, which back-ends serve from parameter
+# space. kernels without such copies are left alone.
+#
+# `calls` determines whether a copy can be passed to functions that only read it, which
+# needs the back-end to pass them a generic pointer to the parameter.
+function read_byval_in_place!(@nospecialize(job::CompilerJob), mod::LLVM.Module,
+                              f::LLVM.Function; calls::Bool)
+    # (kernels launched from device code have their address taken)
+    isempty(LLVM.uses(f)) || return f
+    dl = LLVM.datalayout(mod)
+    first_arg = kernel_state_type(job) === Nothing ? 1 : 2
+    params = [i for (i, param) in enumerate(f.parameters)
+              if i >= first_arg && !isempty(read_only_copies(dl, param, calls))]
+    isempty(params) && return f
+
+    @tracepoint "read byval in place" begin
+
+    # pass the arguments by value again, loading the value they were in the body from it
+    ft = f.function_type
+    new_types = Union{Nothing,LLVMType}[
+        i in params ? (supports_typed_pointers(context()) ?
+                       LLVM.PointerType(ft.parameters[i]) : LLVM.PointerType()) : nothing
+        for i in 1:length(ft.parameters)]
+    new_f = clone_with_converted_args!(mod, f, new_types,
+        (builder, param, i) -> load!(builder, ft.parameters[i], param))
+    for i in params
+        T = ft.parameters[i]
+        attrs = new_f.parameter_attributes[i]
+        push!(attrs, TypeAttribute(:byval, T))
+        # (the parameter layout of the kernel doesn't change)
+        push!(attrs, EnumAttribute(:align, LLVM.abi_alignment(dl, T)))
+        push!(attrs, EnumAttribute(:readonly))
+        push!(attrs, LLVM.version() >= v"21" ? EnumAttribute(:captures, 0) :
+                                               EnumAttribute(:nocapture))
+    end
+    # the kernel now reads memory through its arguments
+    for attr in collect(new_f.function_attributes)
+        Symbol(LLVM.kind(attr)) in (:memory, :readnone, :readonly, :writeonly, :argmemonly,
+                                     :inaccessiblememonly) &&
+            delete!(new_f.function_attributes, attr)
+    end
+    replace_function!(f, new_f)
+
+    # read the copies, and the rest of the value, from the parameter
+    @dispose builder=IRBuilder() begin
+        # make the cloned entry block the entry block again, so that the stack slots in it
+        # stay static, reconstructing the values there
+        conversion, entry = LLVM.blocks(new_f)[1:2]
+        position!(builder, LLVM.before(first(LLVM.instructions(entry))))
+        for i in params
+            old = only(LLVM.uses(new_f.parameters[i])).user
+            new = load!(builder, ft.parameters[i], new_f.parameters[i])
+            replace_uses!(old, new)
+            erase!(old)
+        end
+        erase!(LLVM.terminator(conversion))
+        erase!(conversion)
+
+        for i in params
+            ptr = new_f.parameters[i]
+            value = only(LLVM.uses(ptr)).user::LLVM.LoadInst
+            for (slot, offset, writes) in read_only_copies(dl, value, calls)
+                foreach(erase_with_operands!, writes)
+                position!(builder, LLVM.before(slot))
+                addr = byte_offset!(builder, ptr, offset, LLVM.value_type(slot))
+                replace_uses!(slot, addr)
+                erase!(slot)
+            end
+            for use in collect(LLVM.uses(value))
+                inst = use.user
+                inst isa LLVM.ExtractValueInst || continue
+                T, offset = aggregate_offset(dl, LLVM.value_type(value), LLVM.indices(inst))
+                position!(builder, LLVM.before(inst))
+                field = load!(builder, T, byte_offset!(builder, ptr, offset,
+                                                       LLVM.PointerType(T)))
+                LLVM.alignment!(field, min(LLVM.abi_alignment(dl, T),
+                                           gcd(LLVM.abi_alignment(dl, ft.parameters[i]), offset)))
+                replace_uses!(inst, field)
+                erase!(inst)
+            end
+            # (stores of the whole value to other slots read it from the parameter)
+            isempty(LLVM.uses(value)) && erase!(value)
+        end
+    end
+
+    return new_f
+
+    end
+end
+
+# erase `inst`, and the casts and element extractions only it used
+function erase_with_operands!(inst::LLVM.Instruction)
+    operands = collect(LLVM.operands(inst))
+    erase!(inst)
+    for op in operands
+        (op isa LLVM.ExtractValueInst || op isa LLVM.GetElementPtrInst ||
+         op isa LLVM.BitCastInst) && isempty(LLVM.uses(op)) && erase_with_operands!(op)
+    end
+end
+
+# `ptr` plus `offset` bytes, as a pointer of type `T` (when pointers are typed)
+function byte_offset!(builder::IRBuilder, ptr::LLVM.Value, offset::Int, T::LLVMType)
+    typed = supports_typed_pointers(context())
+    if offset != 0
+        T_int8 = LLVM.Int8Type()
+        typed && (ptr = bitcast!(builder, ptr, LLVM.PointerType(T_int8)))
+        ptr = inbounds_gep!(builder, T_int8, ptr, [ConstantInt(offset)])
+    end
+    typed && LLVM.value_type(ptr) != T && (ptr = bitcast!(builder, ptr, T))
+    return ptr
+end
+
+# the type and byte offset of the element at `indices` in an aggregate of type `T`
+function aggregate_offset(dl::LLVM.DataLayout, T::LLVMType, indices)
+    offset = 0
+    for i in indices
+        if T isa LLVM.StructType
+            offset += LLVM.offsetof(dl, T, i+1)
+            T = LLVM.elements(T)[i+1]
+        else
+            T = LLVM.element_type(T)
+            offset += i * LLVM.abi_size(dl, T)
+        end
+    end
+    return T, offset
+end
+
+# whether `gep` indexes into a vector, whose elements the in-process LLVM can lay out
+# differently than the back-end
+function indexes_vector(gep::LLVM.GetElementPtrInst)
+    T = LLVM.source_element_type(gep)
+    for index in LLVM.indices(gep)[2:end]
+        T isa LLVM.VectorType && return true
+        T = T isa LLVM.StructType ? LLVM.elements(T)[convert(Int, index)+1] :
+                                    LLVM.element_type(T)
+    end
+    return false
+end
+
+# the byte offset in `value` of `v`, if `v` is `value` or an element of it
+function value_offset(dl::LLVM.DataLayout, v::LLVM.Value, value::LLVM.Value)
+    v == value && return 0
+    v isa LLVM.ExtractValueInst || return nothing
+    aggregate = LLVM.operands(v)[1]
+    base = value_offset(dl, aggregate, value)
+    base === nothing && return nothing
+    return base + aggregate_offset(dl, LLVM.value_type(aggregate), LLVM.indices(v))[2]
+end
+
+# the stack slots that hold a copy of (part of) the aggregate `value`, which is only read,
+# as tuples of the slot, the offset of the copy in `value`, and the instructions that write
+# the slot. returns none if `value` is used in other ways than by stores and by reading its
+# elements, as reading it from memory could then be a pessimization.
+function read_only_copies(dl::LLVM.DataLayout, value::LLVM.Value, calls::Bool)
+    T = LLVM.value_type(value)
+    T isa LLVM.StructType || T isa LLVM.ArrayType || return []
+    size = LLVM.abi_size(dl, T)
+    align = LLVM.abi_alignment(dl, T)
+
+    # the slots (elements of) the value are stored to
+    slots = Set{LLVM.AllocaInst}()
+    worklist = LLVM.Value[value]
+    while !isempty(worklist)
+        v = pop!(worklist)
+        for use in LLVM.uses(v)
+            inst = use.user
+            if inst isa LLVM.ExtractValueInst
+                push!(worklist, inst)
+            elseif inst isa LLVM.StoreInst && use.operand_index == 1
+                slot = stack_slot(inst)
+                slot === nothing && v == value && return []
+                slot === nothing || push!(slots, slot)
+            elseif v == value
+                return []
+            end
+        end
+    end
+
+    copies = []
+    isempty(slots) && return copies
+    entry = LLVM.parent(first(slots))
+    index = Dict(inst => i for (i, inst) in enumerate(LLVM.instructions(entry)))
+    for slot in slots
+        copy = read_only_copy(dl, slot, value, calls, index)
+        copy === nothing && continue
+        offset, writes = copy
+        # the copy lies within the argument, and is as aligned there as the slot
+        slot_size = LLVM.abi_size(dl, LLVM.allocated_type(slot))
+        0 <= offset && offset + slot_size <= size || continue
+        gcd(align, offset) % LLVM.alignment(slot) == 0 || continue
+        push!(copies, (slot, offset, writes))
+    end
+    return copies
+end
+
+# the stack slot in the entry block that a store writes to, looking through GEPs and casts
+function stack_slot(store::LLVM.StoreInst)
+    ptr = LLVM.operands(store)[2]
+    while ptr isa LLVM.GetElementPtrInst || ptr isa LLVM.BitCastInst
+        ptr = LLVM.operands(ptr)[1]
+    end
+    ptr isa LLVM.AllocaInst || return nothing
+    LLVM.addrspace(LLVM.value_type(ptr)) == 0 || return nothing
+    count = LLVM.operands(ptr)[1]
+    count isa ConstantInt && convert(Int, count) == 1 || return nothing
+    LLVM.parent(ptr) == first(LLVM.blocks(LLVM.parent(LLVM.parent(ptr)))) || return nothing
+    return ptr
+end
+
+# if the stack slot `slot` holds a copy of (part of) `value`, written in the entry block
+# before it's read, and is only read otherwise, return the offset of the copy in `value` and
+# the instructions that write the slot. `index` gives the position of the instructions in
+# the entry block.
+function read_only_copy(dl::LLVM.DataLayout, slot::LLVM.AllocaInst, value::LLVM.Value,
+                        calls::Bool, index::Dict)
+    entry = LLVM.parent(slot)
+    offset = nothing
+    writes = LLVM.Instruction[]
+    written = Tuple{Int,Int}[]  # the byte ranges stored to
+    reads = LLVM.Instruction[]
+
+    # pointers derived from the slot, with their offset into it when constant
+    worklist = Tuple{LLVM.Value,Union{Int,Nothing}}[(slot, 0)]
+    while !isempty(worklist)
+        ptr, ptr_offset = pop!(worklist)
+        for use in LLVM.uses(ptr)
+            inst = use.user
+            if inst isa LLVM.GetElementPtrInst
+                LLVM.value_type(inst) isa LLVM.PointerType && !indexes_vector(inst) ||
+                    return nothing
+                inner = ptr_offset === nothing ? nothing : LLVM.constant_offset(Int, inst, dl)
+                push!(worklist, (inst, inner === nothing ? nothing : ptr_offset + inner))
+            elseif inst isa LLVM.BitCastInst
+                push!(worklist, (inst, ptr_offset))
+            elseif inst isa LLVM.LoadInst
+                (inst.volatile || isatomic(inst)) && return nothing
+                LLVM.alignment(inst) <= LLVM.alignment(slot) || return nothing
+                push!(reads, inst)
+            elseif inst isa LLVM.StoreInst
+                # a write, which has to store an element of the value, in the entry block
+                use.operand_index == 2 && ptr_offset !== nothing || return nothing
+                (inst.volatile || isatomic(inst)) && return nothing
+                LLVM.parent(inst) == entry || return nothing
+                source = value_offset(dl, LLVM.operands(inst)[1], value)
+                source === nothing && return nothing
+                # (stores of integers that don't fill their bytes extend them)
+                T = LLVM.value_type(LLVM.operands(inst)[1])
+                T isa LLVM.IntegerType && LLVM.width(T) % 8 != 0 && return nothing
+                something(offset, source - ptr_offset) == source - ptr_offset || return nothing
+                offset = source - ptr_offset
+                push!(writes, inst)
+                push!(written, (ptr_offset, LLVM.storage_size(dl, LLVM.value_type(LLVM.operands(inst)[1]))))
+            elseif inst isa LLVM.CallInst
+                callee = LLVM.called_operand(inst)
+                # (only as an argument: operand bundles could capture it)
+                use.operand_index <= length(LLVM.arguments(inst)) || return nothing
+                if callee isa LLVM.Function && startswith(LLVM.name(callee), "llvm.lifetime.")
+                    push!(writes, inst)
+                elseif is_memcpy_source(use)
+                    exceeds_alignment(inst.argument_attributes[2],
+                                      Int(LLVM.alignment(slot))) && return nothing
+                    push!(reads, inst)
+                elseif calls && !(callee isa LLVM.Function && LLVM.isintrinsic(callee)) &&
+                       LLVM.does_not_capture(inst, use.operand_index) &&
+                       LLVM.only_reads_memory(inst, use.operand_index) &&
+                       !exceeds_alignment(inst.argument_attributes[use.operand_index],
+                                          Int(LLVM.alignment(slot))) &&
+                       !(callee isa LLVM.Function &&
+                         exceeds_alignment(callee.parameter_attributes[use.operand_index],
+                                           Int(LLVM.alignment(slot))))
+                    push!(reads, inst)
+                else
+                    return nothing
+                end
+            else
+                return nothing
+            end
+        end
+    end
+    offset === nothing && return nothing
+
+    # the stores have to initialize everything but the padding of the slot, before
+    # anything reads it
+    sort!(written)
+    covered = Tuple{Int,Int}[]
+    for (start, len) in written
+        if !isempty(covered) && start <= covered[end][2]
+            covered[end] = (covered[end][1], max(covered[end][2], start + len))
+        else
+            push!(covered, (start, start + len))
+        end
+    end
+    for (start, len) in data_ranges(dl, LLVM.allocated_type(slot))
+        any(((from, to),) -> from <= start && start + len <= to, covered) || return nothing
+    end
+    last_write = maximum(write -> write isa LLVM.StoreInst ? index[write] : 0, writes)
+    any(read -> get(index, read, typemax(Int)) < last_write, reads) && return nothing
+
+    return offset, writes
+end
+
+# the byte ranges of a value of type `T` that aren't padding, as offsets and lengths
+function data_ranges(dl::LLVM.DataLayout, T::LLVMType, offset::Int=0)
+    if T isa LLVM.StructType
+        mapreduce(vcat, enumerate(LLVM.elements(T)); init=Tuple{Int,Int}[]) do (i, U)
+            data_ranges(dl, U, offset + LLVM.offsetof(dl, T, i))
+        end
+    elseif T isa LLVM.ArrayType
+        U = LLVM.element_type(T)
+        mapreduce(vcat, 0:T.length-1; init=Tuple{Int,Int}[]) do i
+            data_ranges(dl, U, offset + i * LLVM.abi_size(dl, U))
+        end
+    else
+        [(offset, LLVM.storage_size(dl, T))]
+    end
+end
+
+
 # kernel state arguments
 #
 # to facilitate passing stateful information to kernels without having to recompile, e.g.,
