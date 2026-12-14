@@ -4505,6 +4505,19 @@ end
         # an object returned from the compiled function
         make(x) = counter(x)
 
+        # an object of a type the back-end can't allocate
+        import ..GPUCompiler, ..Native
+        mutable struct Unallocatable
+            x::Int
+        end
+        GPUCompiler.unsupported_allocation(::Native.NativeCompilerJob, ::Type{Unallocatable}) =
+            "that this test rejects"
+        @noinline value(u) = u.x
+        function unallocatable(out, x)
+            unsafe_store!(out, value(Unallocatable(x)))
+            return
+        end
+
         # an object that outlives the loop iteration that allocates it
         function carried(out, x)
             c = counter(x)
@@ -4541,6 +4554,7 @@ end
     # objects that need storage beyond what the kernel can provide are rejected
     @test_throws "unsupported allocation of an object that may outlive the loop iteration" run(mod.carried, 3)
     @test_throws "unsupported allocation of an object in a recursive function" run(mod.recursive, 3)
+    @test_throws "unsupported allocation of an object that this test rejects" run(mod.unallocatable, 3)
     job, _ = Native.create_job(mod.make, (Int,); jlruntime=false)
     @test_throws "unsupported allocation of an object that is returned from the compiled function" JuliaContext() do ctx
         GPUCompiler.compile(:llvm, job)

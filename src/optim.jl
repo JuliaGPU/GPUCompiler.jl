@@ -654,7 +654,7 @@ function (self::LowerGCFrame)(fun::LLVM.Function)
             @dispose builder=IRBuilder() begin
                 position!(builder, LLVM.before(call))
                 builder.debug_location = call.debug_location
-                check_allocation!(builder, typ, self.relocs)
+                check_allocation!(self.job, builder, typ, self.relocs)
                 intr = alloc_object_intr(mod)
                 obj = call!(builder, intr.function_type, intr, [sz])
                 replace_uses!(call, pointercast!(builder, obj, T_prjlvalue))
@@ -700,16 +700,21 @@ GPULowerGCFramePass(job, relocs::Relocations) =
 # allocations that the optimizer could not remove are checked here, after Julia's `AllocOpt`,
 # marking the unsupported ones for `check_ir` to report with a backtrace.
 const UNSUPPORTED_ALLOCATION_MARKER = "gpu_unsupported_allocation"
-function check_allocation!(builder::IRBuilder, typ::LLVM.Value, relocs::Relocations)
+function check_allocation!(@nospecialize(job::CompilerJob), builder::IRBuilder,
+                           typ::LLVM.Value, relocs::Relocations)
     ref = referenced_object(typ, relocs)
     ref === nothing && return
     T = something(ref)
     (T isa DataType && isconcretetype(T)) || return
-    Base.datatype_pointerfree(T) && return
-
-    # emit a call to a marker, passing the name of the type
     bb = builder.insert_block
     mod = bb.parent.parent
+    if Base.datatype_pointerfree(T)
+        reason = unsupported_allocation(job, T)
+        reason === nothing || emit_allocation_error!(builder, mod, reason)
+        return
+    end
+
+    # emit a call to a marker, passing the name of the type
     name = globalstring_ptr!(builder, string(T), "allocated_type")
     marker_type = LLVM.FunctionType(LLVM.VoidType(), [name.value_type])
     marker = get!(mod.functions, UNSUPPORTED_ALLOCATION_MARKER) do
