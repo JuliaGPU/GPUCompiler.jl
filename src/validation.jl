@@ -164,6 +164,7 @@ const DYNAMIC_CALL     = "dynamic function invocation"
 const NO_METHOD        = "call with no matching method"
 const UNKNOWN_INTRINSIC = "call to an unknown LLVM intrinsic"
 const UNSUPPORTED_ALLOCATION = "allocation of an object with references"
+const UNSUPPORTED_THREAD_ALLOCATION = "allocation of an object"
 const UNSUPPORTED_CONSTANT = "use of a constant that is not isbits, a Symbol or a type"
 
 function show_reason(io::IO, err::InvalidIRError, error::IRError)
@@ -182,6 +183,8 @@ function show_reason(io::IO, err::InvalidIRError, error::IRError)
             printstyled(io, " (", meta, ")"; color=:red)
         elseif kind == UNSUPPORTED_ALLOCATION
             printstyled(io, " (", meta, ")"; color=:red)
+        elseif kind == UNSUPPORTED_THREAD_ALLOCATION
+            printstyled(io, " ", meta; color=:red)
         elseif kind == UNSUPPORTED_CONSTANT
             printstyled(io, " (of type ", meta, ")"; color=:red)
         end
@@ -621,6 +624,8 @@ function check_ir!(job, errors::Vector{IRError}, inst::LLVM.CallInst, relocs::Re
             push!(errors, (UNKNOWN_INTRINSIC, bt, nothing))
         elseif fn == UNSUPPORTED_ALLOCATION_MARKER
             push!(errors, (UNSUPPORTED_ALLOCATION, bt, static_assert_message(inst)))
+        elseif fn == THREAD_ALLOCATION_MARKER
+            push!(errors, (UNSUPPORTED_THREAD_ALLOCATION, bt, static_assert_message(inst)))
         elseif fn == "jl_get_binding_or_error" || fn == "ijl_get_binding_or_error"
             try
                 m, sym = inst.arguments

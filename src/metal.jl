@@ -348,8 +348,8 @@ end
 
 function finish_runtime_intrinsics!(@nospecialize(job::CompilerJob{MetalCompilerTarget}),
                                     mod::LLVM.Module)
-    # AIR input arguments need to be threaded after GC lowering and runtime linking:
-    # `gpu_gc_pool_alloc` can call runtime helpers that use thread-position intrinsics.
+    # AIR input arguments need to be threaded after runtime linking: runtime functions, like
+    # the exception reporters, can use thread-position intrinsics.
     #
     # Thread the arguments here, but inline in `optimize_module!`, not now. Julia's const-region
     # metadata on by-pointer aggregate loads is not IPO-safe until `LateLowerGCPass` clears it
@@ -362,8 +362,7 @@ function finish_runtime_intrinsics!(@nospecialize(job::CompilerJob{MetalCompiler
     return changed
 end
 
-# Inline the device code, including the late-linked Metal allocation runtime whose shape
-# `lower_air!` later needs to rewrite generic null tests.
+# Inline the device code.
 #
 # This runs at the end of `optimize!`, after `LateLowerGCPass`, and that order matters. Julia's
 # by-pointer aggregate loads carry const-region metadata (`!tbaa jtbaa_const`, `!invariant.load`,
@@ -640,10 +639,8 @@ end
 # this keeps the `:llvm` output (e.g. `code_llvm`) close to what Julia generated, using
 # generic LLVM intrinsics, while the `:asm`/`:obj` outputs contain AIR intrinsics.
 function lower_air!(@nospecialize(job::CompilerJob{MetalCompilerTarget}), mod::LLVM.Module)
-    # Avoid generic-space null tests of pointers selected from concrete address spaces.
-    # AIR can miscompile the generic comparison, while comparing in the source address
-    # space and casting only the surviving pointer is the shape Julia emits for direct
-    # Metal.malloc uses.
+    # AIR can miscompile generic null tests. Compare in the source address space and
+    # cast only the surviving pointer.
     rewrite_generic_null_selects!(mod)
 
     # lower LLVM atomics to AIR atomic intrinsics (including the fences that ordered atomics

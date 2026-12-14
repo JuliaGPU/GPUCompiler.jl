@@ -427,9 +427,22 @@ relocation_table_pointer(@nospecialize(job::CompilerJob), builder::IRBuilder,
     error("The `:table` relocation lowering requires " *
           "$(nameof(typeof(job.config.target))) to implement `relocation_table_pointer`")
 
+"""
+    unsupported_allocation(job, T)
+
+Return `nothing` if the back-end supports allocating `T`, or a reason completing
+"unsupported allocation of an object ...". This is called for surviving allocations
+of known plain-data types, including those that do not escape.
+
+Storage is private to the allocating thread and valid at most until the compiled entry
+point returns. A reference stored through an output pointer must also respect this
+lifetime. The compiler cannot diagnose later uses of such a reference.
+"""
+unsupported_allocation(@nospecialize(job::CompilerJob), @nospecialize(T::Type)) = nothing
+
 # the Julia module to look up target-specific runtime functions in (this includes both
-# target-specific functions from the GPU runtime library, like `malloc`, but also
-# replacements functions for operations like `Base.sin`)
+# target-specific functions from the GPU runtime library, like `signal_exception`, but also
+# replacement functions for operations like `Base.sin`)
 runtime_module(@nospecialize(job::CompilerJob)) = error("Not implemented")
 
 """
