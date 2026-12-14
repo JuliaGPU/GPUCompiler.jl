@@ -2410,13 +2410,12 @@ end
 # module metadata is used to identify global buffers that are used as kernel arguments.
 function add_globals_metadata!(@nospecialize(job::CompilerJob), mod::LLVM.Module)
     # Iterate through arguments and create metadata for them
-    globs = globals(mod)
-    dl = datalayout(mod)
+    dl = mod.datalayout
 
     i = 1
-    for gv in globs
-        gv_typ = global_value_type(gv)
-        (isconstant(gv) && gv_typ isa LLVM.PointerType && addrspace(gv_typ) == 3) || continue
+    for gv in mod.globals
+        gv_typ = gv.global_value_type
+        (gv.constant && gv_typ isa LLVM.PointerType && gv_typ.addrspace == 3) || continue
 
         global_infos = Metadata[]
 
@@ -2439,29 +2438,29 @@ function add_globals_metadata!(@nospecialize(job::CompilerJob), mod::LLVM.Module
         push!(md, MDString("air.read_write")) # TODO: Check for const array
 
         push!(md, MDString("air.address_space"))
-        push!(md, Metadata(ConstantInt(Int32(addrspace(global_value_type(gv))))))
+        push!(md, Metadata(ConstantInt(Int32(gv_typ.addrspace))))
 
-        arg_type_name, arg_type_size = if !is_opaque(gv_typ)
-            string(eltype(gv_typ)), Int(sizeof(dl, eltype(gv_typ)))
+        arg_type_name, arg_type_size = if !isopaque(gv_typ)
+            string(gv_typ.element_type), Int(LLVM.abi_size(dl, gv_typ.element_type))
         else
-            string(gv_typ), Int(sizeof(dl, gv_typ))
+            string(gv_typ), Int(LLVM.abi_size(dl, gv_typ))
         end
 
         push!(md, MDString("air.arg_type_size"))
         push!(md, Metadata(ConstantInt(Int32(arg_type_size))))
 
         push!(md, MDString("air.arg_type_align_size"))
-        push!(md, Metadata(ConstantInt(Int32(alignment(gv)))))
+        push!(md, Metadata(ConstantInt(Int32(gv.alignment))))
 
         push!(md, MDString("air.arg_type_name"))
         push!(md, MDString(arg_type_name))
 
         push!(md, MDString("air.arg_name"))
-        push!(md, MDString(String(LLVM.name(gv))))
+        push!(md, MDString(String(gv.name)))
 
         push!(global_infos, MDNode(md))
 
-        push!(metadata(mod)["air.global_bindings"], MDNode(global_infos))
+        push!(get!(mod.metadata, "air.global_bindings").operands, MDNode(global_infos))
 
         i += 1
     end
