@@ -25,9 +25,10 @@ this store; invalidation callbacks attached to each `MethodInstance` clip `max_w
 stale CIs when methods are redefined.
 """
 struct CodeCache
-    dict::IdDict{MethodInstance, Vector{CodeInstance}}
+    # not an `IdDict`, for the reason given at `session_results_cache`
+    dict::Dict{MethodInstance, Vector{CodeInstance}}
 
-    CodeCache() = new(IdDict{MethodInstance, Vector{CodeInstance}}())
+    CodeCache() = new(Dict{MethodInstance, Vector{CodeInstance}}())
 end
 
 function Base.show(io::IO, ::MIME"text/plain", cc::CodeCache)
