@@ -35,7 +35,7 @@ using Core: MethodInstance, CodeInstance, CodeInfo
 using Base: allocatedinline
 
 # `HAS_INTEGRATED_CACHE` distinguishes 1.11+ (owner-keyed `Core.Compiler.InternalCodeCache`)
-# from 1.10 (per-interpreter `CodeCache` IdDict + invalidation callbacks). The two have
+# from 1.10 (per-interpreter `CodeCache` dict + invalidation callbacks). The two have
 # disjoint shapes; everything cache-related fans on this flag.
 const HAS_INTEGRATED_CACHE = VERSION >= v"1.11.0-DEV.1552"
 

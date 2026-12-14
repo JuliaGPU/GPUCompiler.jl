@@ -557,7 +557,12 @@ struct SessionResultEntry
     value::Any
 end
 
-const session_results_cache = IdDict{CodeInstance,Vector{SessionResultEntry}}()
+# Not an `IdDict`: on Julia 1.10 and 1.11, storing into one depends on `convert(V, ::Any)`,
+# because its `setindex!` doesn't specialize on the value, so packages that add
+# `convert(::Type{Vector{T}}, ...)` methods would invalidate the code doing so. Package
+# images there can also attach the stores into one `IdDict` to the `setindex!` of another,
+# spreading those invalidations to unrelated code.
+const session_results_cache = Dict{CodeInstance,Vector{SessionResultEntry}}()
 const session_results_lock = ReentrantLock()
 
 function session_results(::Type{V}, ci::CodeInstance, config::CompilerConfig) where {V}
