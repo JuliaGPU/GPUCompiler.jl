@@ -85,8 +85,9 @@ end
 # SPIR-V cannot express those (they only have atomics on device/global and threadgroup/local
 # memory), but they don't need to be atomic: no other thread can access a thread's stack, even
 # when it has a pointer to it (thread memory is private to every thread), so plain accesses
-# behave the same. Anything this cannot trace back to an `alloca`, e.g., a function argument
-# or a loaded pointer, is not known to be private.
+# behave the same. Arguments and call results are followed when the function is defined in
+# the module, which covers objects in a kernel's frame (see allocations.jl). Anything else this
+# cannot trace back to an `alloca`, e.g., a loaded pointer, is not known to be private.
 function is_thread_private(@nospecialize(ptr::LLVM.Value))
     seen = Set{LLVM.Value}()
     worklist = LLVM.Value[ptr]
@@ -104,11 +105,40 @@ function is_thread_private(@nospecialize(ptr::LLVM.Value))
             append!(worklist, first.(val.incoming))
         elseif val isa LLVM.SelectInst
             push!(worklist, val.operands[2], val.operands[3])
+        elseif val isa LLVM.Argument && (ops = caller_operands(val)) !== nothing
+            append!(worklist, ops)
+        elseif val isa LLVM.CallInst && (rets = returned_values(val)) !== nothing
+            append!(worklist, rets)
         else
             return false
         end
     end
     return true
+end
+
+# The operands passed for `arg` if its function is only called directly from within the module,
+# or `nothing`.
+function caller_operands(arg::LLVM.Argument)
+    f = LLVM.parent(arg)
+    LLVM.linkage(f) in (LLVM.API.LLVMInternalLinkage, LLVM.API.LLVMPrivateLinkage) ||
+        return nothing
+    i = findfirst(==(arg), collect(LLVM.parameters(f)))
+    ops = LLVM.Value[]
+    for use in LLVM.uses(f)
+        call = LLVM.user(use)
+        call isa LLVM.CallBase && LLVM.called_operand(call) == f || return nothing
+        push!(ops, LLVM.arguments(call)[i])
+    end
+    return ops
+end
+
+# The values the function called by `call` can return, if it is defined in the module, or
+# `nothing`.
+function returned_values(call::LLVM.CallInst)
+    f = LLVM.called_operand(call)
+    f isa LLVM.Function && !isdeclaration(f) || return nothing
+    return LLVM.Value[LLVM.operands(inst)[1] for bb in LLVM.blocks(f)
+                      for inst in LLVM.instructions(bb) if inst isa LLVM.RetInst]
 end
 
 # Replace an atomic operation on the thread's own memory (see `is_thread_private`) by plain

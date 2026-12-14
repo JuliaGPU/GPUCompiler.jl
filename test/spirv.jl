@@ -277,6 +277,13 @@ end
                 $body
                   ret void
                 }
+                define internal ptr addrspace(4) @make(ptr %frame) {
+                  %p = addrspacecast ptr %frame to ptr addrspace(4)
+                  ret ptr addrspace(4) %p
+                }
+                define internal ptr addrspace(4) @pass(ptr addrspace(4) %x) {
+                  ret ptr addrspace(4) %x
+                }
                 define internal void @callee(ptr addrspace(4) %x) {
                   %r = addrspacecast ptr addrspace(4) %x to ptr
                   store i8 0, ptr %r
@@ -300,6 +307,18 @@ end
         @test isempty(errors("""
             %p = addrspacecast ptr %stack to ptr addrspace(4)
             call void @callee(ptr addrspace(4) %p)"""))
+        # (an object a callee allocated in the caller's frame)
+        @test isempty(errors("""
+            %p = call ptr addrspace(4) @make(ptr %stack)
+            %r = addrspacecast ptr addrspace(4) %p to ptr
+            store i8 0, ptr %r"""))
+        @test isempty(errors("""
+            %p = call ptr addrspace(4) @make(ptr %stack)
+            atomicrmw add ptr addrspace(4) %p, i32 1 monotonic"""))
+        @test only(errors("""
+            %p = call ptr addrspace(4) @pass(ptr addrspace(4) %ref)
+            %r = addrspacecast ptr addrspace(4) %p to ptr
+            store i8 0, ptr %r""")) |> contains(ref_error)
         @test only(errors("""
             %r = addrspacecast ptr addrspace(4) %ref to ptr
             store i8 0, ptr %r""")) |> contains(ref_error)
@@ -503,8 +522,7 @@ end
         end
     end
 
-    # sites in runtime functions that optimization introduces calls to (`gc_pool_alloc`,
-    # which reports running out of memory) are numbered along with the kernel's
+    # allocating an object can't fail, so it doesn't add a site
     mod = @eval module $(gensym())
         import ..GPUCompiler
         mutable struct Box
@@ -524,34 +542,67 @@ end
         dispose(meta.ir)
         meta.exception_sites
     end
-    @test length(sites) == 2
-    @test GPUCompiler.ExceptionSite("Error", "reason", []) in sites
+    @test sites == [GPUCompiler.ExceptionSite("Error", "reason", [])]
 end
 
-@testset "failed runtime boxing" begin
+@testset "runtime boxing" begin
     mod = @eval module $(gensym())
         import ..GPUCompiler
 
-        function kernel(x::Float32)
-            throw(GPUCompiler.Runtime.box_float32(x))
+        @noinline unbox(b) = GPUCompiler.Runtime.unbox(b, Float32)
+        function kernel(out::Core.LLVMPtr{Float32,1}, x::Float32)
+            unsafe_store!(out, unbox(GPUCompiler.Runtime.box_float32(x)))
+            return
         end
     end
 
-    # Call the helper directly because Julia's lowering of boxed exception fields varies by
-    # version. The allocator-less SPIR-V runtime should take a real OOM path before the stores.
+    # the box is returned by the runtime function that allocates it, so its storage is the
+    # kernel's, and the module stays valid SPIR-V
+    tt = Tuple{Core.LLVMPtr{Float32,1},Float32}
     @test @filecheck begin
-        @check_label "define spir_kernel void @_Z6kernel"
-        @check "gpu_malloc"
-        @check "icmp eq"
-        @check "br i1"
-        @check "gpu_report_oom"
-        @check "gpu_signal_exception"
-        @check "store"
-        @check "store"
-        @check "gpu_report_exception"
-        @check "gpu_signal_exception"
-        SPIRV.code_llvm(mod.kernel, Tuple{Float32}; backend, kernel=true, dump_module=true)
+        @check_label "define spir_kernel void @_Z"
+        @check "alloca"
+        @check_not "julia.gpu.alloc_object"
+        SPIRV.code_llvm(mod.kernel, tt; backend, kernel=true, dump_module=true)
     end
+    SPIRV.code_native(devnull, mod.kernel, tt; backend, kernel=true, validate=true)
+end
+
+@testset "object returned in the caller's frame" begin
+    mod = @eval module $(gensym())
+        mutable struct Pair32
+            a::Float32
+            b::Float32
+        end
+        @noinline make(x) = Pair32(x, x + 1f0)
+        function kernel(out::Core.LLVMPtr{Float32,1}, x::Float32)
+            v = make(x)
+            # as `MVector`'s `setindex!` does
+            unsafe_store!(Ptr{Float32}(pointer_from_objref(v)), 0f0)
+            unsafe_store!(out, v.a + v.b)
+            return
+        end
+
+        mutable struct Counter
+            @atomic n::Int32
+        end
+        @noinline counter(x) = Counter(x)
+        function atomic_kernel(out::Core.LLVMPtr{Int32,1}, x::Int32)
+            c = counter(x)
+            @atomic c.n += Int32(1)
+            unsafe_store!(out, @atomic c.n)
+            return
+        end
+    end
+
+    # the object lives in the kernel's frame, so a `Ptr` to it is a valid private pointer
+    tt = Tuple{Core.LLVMPtr{Float32,1},Float32}
+    SPIRV.code_native(devnull, mod.kernel, tt; backend, kernel=true, validate=true,
+                      supports_generic_pointers=true)
+
+    # an atomic operation on it is a plain access
+    SPIRV.code_native(devnull, mod.atomic_kernel, Tuple{Core.LLVMPtr{Int32,1},Int32};
+                      backend, kernel=true, validate=true, supports_generic_pointers=true)
 end
 
 @testset "baked boxed relocation cleanup" begin
@@ -1060,7 +1111,7 @@ end
         end
     end
 
-    # `gc_pool_alloc` and the reporting functions it calls are linked once, and internalized
+    # the reporting functions are linked once, and internalized
     @test @filecheck begin
         @check_not "LinkageAttributes \"gpu_"
         SPIRV.code_native(mod.kernel, Tuple{Core.LLVMPtr{Int,1},Int}; backend, kernel=true,
@@ -1075,12 +1126,9 @@ end
     # (#924)
     mod = @eval module $(gensym())
         using ..GPUCompiler
-        import ..ExternalAllocatorRuntime
+        import ..TestRuntime
         struct Params <: GPUCompiler.AbstractCompilerParams end
-        GPUCompiler.runtime_module(::CompilerJob{<:Any,Params}) = ExternalAllocatorRuntime
-        GPUCompiler.isintrinsic(job::CompilerJob{SPIRVCompilerTarget,Params}, fn::String) =
-            fn == "test_malloc" ||
-            @invoke GPUCompiler.isintrinsic(job::CompilerJob{SPIRVCompilerTarget}, fn::String)
+        GPUCompiler.runtime_module(::CompilerJob{<:Any,Params}) = TestRuntime
 
         # `InexactError` boxes its arguments in a tuple
         function bool(out, x)
@@ -1102,7 +1150,7 @@ end
         target = SPIRVCompilerTarget(; backend, validate=true)
         job = CompilerJob(source, CompilerConfig(target, mod.Params(); kernel=true))
 
-        @test @filecheck implicit_check_not=["{{(load|store) atomic|atomicrmw|cmpxchg}}", "call {{.*}}@test_malloc"] begin
+        @test @filecheck implicit_check_not=["{{(load|store) atomic|atomicrmw|cmpxchg}}"] begin
             @check "define spir_kernel void @_Z"
             GPUCompiler.code_llvm(stdout, job; dump_module=true)
         end
@@ -1114,12 +1162,9 @@ end
     # reference other objects
     mod = @eval module $(gensym())
         using ..GPUCompiler
-        import ..ExternalAllocatorRuntime
+        import ..TestRuntime
         struct Params <: GPUCompiler.AbstractCompilerParams end
-        GPUCompiler.runtime_module(::CompilerJob{<:Any,Params}) = ExternalAllocatorRuntime
-        GPUCompiler.isintrinsic(job::CompilerJob{SPIRVCompilerTarget,Params}, fn::String) =
-            fn == "test_malloc" ||
-            @invoke GPUCompiler.isintrinsic(job::CompilerJob{SPIRVCompilerTarget}, fn::String)
+        GPUCompiler.runtime_module(::CompilerJob{<:Any,Params}) = TestRuntime
 
         mutable struct Counter
             x::Int

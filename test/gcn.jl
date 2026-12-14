@@ -907,7 +907,7 @@ false && @testset "GC and TLS lowering" begin
         @check_not "jl_pop_gc_frame"
         @check_not "jl_get_gc_frame_slot"
         @check_not "jl_new_gc_frame"
-        @check "gpu_gc_pool_alloc"
+        @check "scratch_"
         GCN.code_native(mod.kernel, Tuple{Int})
     end
 
@@ -925,7 +925,7 @@ false && @testset "GC and TLS lowering" begin
     end
 
     @test @filecheck begin
-        @check_not "gpu_gc_pool_alloc"
+        @check_not "scratch_"
         GCN.code_native(ref_kernel, Tuple{Ptr{Int64}, Int})
     end
 end
@@ -945,7 +945,7 @@ end
     @test @filecheck begin
         @check_label "define void @{{(julia|j)_kernel_[0-9]+}}"
         @check_not "jl_box_float32"
-        @check_not "gpu_gc_pool_alloc"
+        @check_not "alloca"
         GCN.code_llvm(mod.kernel, Tuple{Float32,Ptr{Float32}}; dump_module=true)
     end
     GCN.code_native(devnull, mod.kernel, Tuple{Float32,Ptr{Float32}})

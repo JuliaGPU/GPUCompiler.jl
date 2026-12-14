@@ -163,13 +163,12 @@ compile(:signal_exception, Nothing, ())
 
 # expected functions for simple exception handling
 compile(:report_exception, Nothing, (StringPointer,))
-compile(:report_oom, Nothing, (Csize_t,))
 
 # expected functions for verbose exception handling
 compile(:report_exception_frame, Nothing, (Cint, StringPointer, StringPointer, Cint))
 compile(:report_exception_name, Nothing, (StringPointer,))
 
-# replaces the functions above, except `report_oom`, for back-ends that opt into
+# replaces the functions above for back-ends that opt into
 # `uses_exception_sites`
 compile(:exception_site, Nothing, (Int32,))
 
@@ -177,27 +176,10 @@ compile(:exception_site, Nothing, (Int32,))
 #       in order to provide some debug information without stack unwinding.
 
 
-## GC
+## boxing and unboxing
 
 # FIXME: get rid of this and allow boxed types
 T_prjlvalue() = convert(LLVMType, Any; allow_boxed=true)
-
-function gc_pool_alloc(sz::Csize_t)
-    ptr = malloc(sz)
-    if ptr == C_NULL
-        report_oom(sz)
-        throw(OutOfMemoryError())
-    end
-    return unsafe_pointer_to_objref(ptr)
-end
-
-compile(gc_pool_alloc, Any, (Csize_t,), T_prjlvalue)
-
-# expected functions for GC support
-compile(:malloc, Ptr{Nothing}, (Csize_t,))
-
-
-## boxing and unboxing
 
 const tag_type = UInt
 const tag_size = sizeof(tag_type)
@@ -229,12 +211,7 @@ end
     tag = type_tag(val)
 
     quote
-        ptr = malloc($(Csize_t(allocsz)))
-
-        if ptr == C_NULL
-            report_oom($(Csize_t(allocsz)))
-            throw(OutOfMemoryError())
-        end
+        ptr = GPUCompiler.alloc_object($(Csize_t(allocsz)))
 
         # store the type tag
         ptr = convert(Ptr{tag_type}, ptr)

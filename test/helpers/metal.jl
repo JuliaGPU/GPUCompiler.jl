@@ -24,12 +24,6 @@ module ThreadedRuntime
     using ..GPUCompiler
 
     signal_exception() = return
-    malloc(sz) = C_NULL
-    function report_oom(sz)
-        ccall("extern julia.air.thread_position_in_grid.v3i32", llvmcall,
-              NTuple{3, VecElement{UInt32}}, ())
-        return
-    end
     report_exception(ex) = return
     report_exception_name(ex) = return
     report_exception_frame(idx, func, file, line) = return

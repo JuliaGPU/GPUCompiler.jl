@@ -428,7 +428,7 @@ relocation_table_pointer(@nospecialize(job::CompilerJob), builder::IRBuilder,
           "$(nameof(typeof(job.config.target))) to implement `relocation_table_pointer`")
 
 # the Julia module to look up target-specific runtime functions in (this includes both
-# target-specific functions from the GPU runtime library, like `malloc`, but also
+# target-specific functions from the GPU runtime library, like `signal_exception`, but also
 # replacements functions for operations like `Base.sin`)
 runtime_module(@nospecialize(job::CompilerJob)) = error("Not implemented")
 

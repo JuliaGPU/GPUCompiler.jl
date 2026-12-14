@@ -211,8 +211,8 @@ julia_reference_addrspace(@nospecialize(job::CompilerJob{SPIRVCompilerTarget})) 
 # Where the generic pointer `val` can point: a set of `:stack` (the thread's own stack, see
 # `is_thread_private`), `:private` (other memory in the Function storage class, e.g. through a
 # `Ptr`), `:other` (another storage class) and `:unknown`. Pointers are followed through
-# casts, GEPs, phis and selects, and an argument of a function that is only called directly
-# through the operands its callers pass.
+# casts, GEPs, phis and selects, a call through the values its callee returns, and an argument
+# of a function that is only called directly through the operands its callers pass.
 function pointer_origins(val::LLVM.Value)
     origins = Set{Symbol}()
     seen = Set{LLVM.Value}()
@@ -237,25 +237,10 @@ function pointer_origins(val::LLVM.Value)
             append!(worklist, LLVM.operands(val)[2:3])
         elseif val isa Union{LLVM.PointerNull,LLVM.UndefValue,LLVM.PoisonValue}
             continue
-        elseif val isa LLVM.Argument
-            f = LLVM.parent(val)
-            i = findfirst(==(val), collect(f.parameters))
-            callers = LLVM.Instruction[]
-            known = LLVM.linkage(f) in (LLVM.API.LLVMInternalLinkage,
-                                        LLVM.API.LLVMPrivateLinkage)
-            for use in LLVM.uses(f)
-                call = use.user
-                if call isa LLVM.CallBase && LLVM.called_operand(call) == f
-                    push!(callers, call)
-                else
-                    known = false
-                end
-            end
-            if known
-                append!(worklist, LLVM.Value[LLVM.arguments(call)[i] for call in callers])
-            else
-                push!(origins, :unknown)
-            end
+        elseif val isa LLVM.CallInst && (rets = returned_values(val)) !== nothing
+            append!(worklist, rets)
+        elseif val isa LLVM.Argument && (ops = caller_operands(val)) !== nothing
+            append!(worklist, ops)
         else
             push!(origins, :unknown)
         end

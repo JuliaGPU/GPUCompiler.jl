@@ -60,7 +60,6 @@ function optimize!(@nospecialize(job::CompilerJob), mod::LLVM.Module,
             register!(pb, GPULowerCPUFeaturesPass(job))
             register!(pb, GPULowerPTLSPass(job))
             register!(pb, GPULowerGCFramePass(job, relocs))
-            register!(pb, GPUInternalizeRuntimePass(job))
             register!(pb, GPULinkLibrariesPass(job))
             register!(pb, GPUFinishRuntimeIntrinsicsPass(job))
             register!(pb, AddKernelStatePass(job))
@@ -74,6 +73,15 @@ function optimize!(@nospecialize(job::CompilerJob), mod::LLVM.Module,
                 buildNewPMPipeline!(mpm, job, opt_level)
             end
             run!(pb, mod, tm)
+        end
+        if lower_object_allocations!(job, mod)
+            @dispose pb=PassBuilder() begin
+                add!(pb, FunctionPassManager()) do fpm
+                    add!(fpm, SROAPass())
+                    add!(fpm, instcombine_pass(job))
+                end
+                run!(pb, mod, tm)
+            end
         end
         optimize_module!(job, mod)
         run!(DeadArgumentEliminationPass(), mod, tm)
@@ -430,7 +438,6 @@ function buildIntrinsicLoweringPipeline(mpm, @nospecialize(job::CompilerJob), op
             add!(fpm, "GPULowerGCFrame")
         end
         if job.config.libraries
-            add!(mpm, GPUInternalizeRuntimePass(job))
             add!(mpm, GPULinkLibrariesPass(job))
             add!(mpm, GPUFinishRuntimeIntrinsicsPass(job))
         end
@@ -596,44 +603,6 @@ function (self::CPUFeatures)(mod::LLVM.Module)
 end
 GPULowerCPUFeaturesPass(job) = ModulePass("GPULowerCPUFeatures", CPUFeatures(job))
 
-# GC lowering introduces calls to `gc_pool_alloc` during optimization, long after the runtime
-# library was linked and internalized. linking it again then would import fresh copies of
-# the runtime functions it calls, as the existing ones are internal (and possibly optimized
-# to a different ABI). instead, `emit_llvm` links it up front and preserves its external
-# linkage, so that its definition survives and its callable ABI remains intact, until
-# `GPUInternalizeRuntimePass` runs after GC lowering.
-function late_runtime_functions(@nospecialize(job::CompilerJob), mod::LLVM.Module)
-    rts = Runtime.RuntimeMethodInstance[]
-    if job.config.optimize && !uses_julia_runtime(job) &&
-       haskey(mod.functions, "julia.gc_alloc_obj")
-        push!(rts, Runtime.get(:gc_pool_alloc))
-    end
-    return rts
-end
-
-# declare the late runtime functions `mod` needs but lacks, returning whether there were any
-function declare_late_runtime_functions!(@nospecialize(job::CompilerJob), mod::LLVM.Module)
-    declared = false
-    for rt in late_runtime_functions(job, mod)
-        haskey(mod.functions, rt.llvm_name) && continue
-        LLVM.Function(mod, rt.llvm_name, runtime_function_type(job, rt))
-        declared = true
-    end
-    return declared
-end
-
-struct InternalizeRuntime
-    job::CompilerJob
-end
-function (self::InternalizeRuntime)(mod::LLVM.Module)
-    self.job.config.toplevel || return false
-    f = get(mod.functions, Runtime.get(:gc_pool_alloc).llvm_name, nothing)
-    (f === nothing || isdeclaration(f) || f.linkage == LLVM.Linkage.Internal) && return false
-    f.linkage = LLVM.Linkage.Internal
-    return true
-end
-GPUInternalizeRuntimePass(job) = ModulePass("GPUInternalizeRuntime", InternalizeRuntime(job))
-
 struct LinkLibraries
     job::CompilerJob
 end
@@ -659,14 +628,7 @@ end
 GPUFinishRuntimeIntrinsicsPass(job) =
     ModulePass("GPUFinishRuntimeIntrinsics", FinishRuntimeIntrinsics(job))
 
-# lower object allocations to to PTX malloc
-#
-# this is a PoC implementation that is very simple: allocate, and never free. it also runs
-# _before_ Julia's GC lowering passes, so we don't get to use the results of its analyses.
-# when we ever implement a more potent GC, we will need those results, but the relevant pass
-# is currently very architecture/CPU specific: hard-coded pool sizes, TLS references, etc.
-# such IR is hard to clean-up, so we probably will need to have the GC lowering pass emit
-# lower-level intrinsics which then can be lowered to architecture-specific code.
+# Preserve allocations for escape analysis before Julia lowers them to GC runtime calls.
 struct LowerGCFrame
     job::CompilerJob
     relocs::Relocations
@@ -680,7 +642,6 @@ function (self::LowerGCFrame)(fun::LLVM.Function)
     if alloc_obj !== nothing
         alloc_obj_ft = alloc_obj.function_type
         T_prjlvalue = alloc_obj_ft.return_type
-        T_pjlvalue = convert(LLVMType, Any; allow_boxed=true)
 
         for use in collect(alloc_obj.uses)
             call = use.user::LLVM.CallInst
@@ -690,13 +651,13 @@ function (self::LowerGCFrame)(fun::LLVM.Function)
             sz = ops[2]
             typ = ops[3]
 
-            # replace with PTX alloc_obj
             @dispose builder=IRBuilder() begin
                 position!(builder, LLVM.before(call))
                 builder.debug_location = call.debug_location
                 check_allocation!(builder, typ, self.relocs)
-                ptr = call!(builder, Runtime.get(:gc_pool_alloc), [sz])
-                replace_uses!(call, ptr)
+                intr = alloc_object_intr(mod)
+                obj = call!(builder, intr.function_type, intr, [sz])
+                replace_uses!(call, pointercast!(builder, obj, T_prjlvalue))
             end
 
             erase!(call)
@@ -730,7 +691,7 @@ GPULowerGCFramePass(job, relocs::Relocations) =
 
 # only allocations of objects without references to other heap objects are supported.
 #
-# there is no garbage collector on the device, and `gc_pool_alloc` only provides the object's
+# there is no garbage collector on the device, and `alloc_object` only provides the object's
 # memory (without the header Julia's runtime expects, e.g., for `typeof`), so what works is a
 # statically-typed use of an object that holds plain data (an escaping `Ref{Int}`, a mutable
 # struct with bits fields, a boxed bits value). references are a different matter: Julia puts

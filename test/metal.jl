@@ -667,7 +667,7 @@ end
     end
 end
 
-@testset "GC runtime input arguments" begin
+@testset "object allocations" begin
     mod = @eval module $(gensym())
         mutable struct PleaseAllocate
             y::Csize_t
@@ -696,22 +696,20 @@ end
         end
     end
 
+    # an object that escapes into a call is allocated in thread memory, which is what AIR's
+    # generic pointers point to
     ir = sprint() do io
-        Metal.code_llvm_threaded_runtime(io, mod.kernel, Tuple{Int};
-                                         kernel=true, dump_module=true)
+        Metal.code_llvm(io, mod.kernel, Tuple{Int}; kernel=true, dump_module=true)
     end
-    # `gpu_gc_pool_alloc` is inlined, so the kernel takes the input its `report_oom` reads
-    @test occursin(r"define void @\S+\(.*<3 x i32> %thread_position_in_grid\)", ir)
-    @test !occursin(r"declare .*@gpu_gc_pool_alloc\(", ir)
+    @test occursin(r"= alloca\b", ir)
+    @test !occursin("julia.gpu.alloc_object", ir)
 
-    # Make sure moving Metal's input-argument threading after GC lowering does not force
-    # allocations that the optimizer can still prove unnecessary.
+    # and objects the optimizer can remove still are
     ir = sprint() do io
-        Metal.code_llvm_threaded_runtime(io, mod.ref_kernel,
-                                         Tuple{Core.LLVMPtr{Int64,1}, Int};
-                                         kernel=true, dump_module=true)
+        Metal.code_llvm(io, mod.ref_kernel, Tuple{Core.LLVMPtr{Int64,1}, Int};
+                        kernel=true, dump_module=true)
     end
-    @test !occursin("gpu_gc_pool_alloc", ir)
+    @test !occursin(r"= alloca\b", ir)
 end
 
 @testset "exception sites" begin
@@ -2970,12 +2968,9 @@ end
     # express (#904, Metal.jl#955)
     mod = @eval module $(gensym())
         using ..GPUCompiler
-        import ..ExternalAllocatorRuntime
+        import ..TestRuntime
         struct Params <: GPUCompiler.AbstractCompilerParams end
-        GPUCompiler.runtime_module(::CompilerJob{<:Any,Params}) = ExternalAllocatorRuntime
-        GPUCompiler.isintrinsic(job::CompilerJob{MetalCompilerTarget,Params}, fn::String) =
-            fn == "test_malloc" ||
-            @invoke GPUCompiler.isintrinsic(job::CompilerJob{MetalCompilerTarget}, fn::String)
+        GPUCompiler.runtime_module(::CompilerJob{<:Any,Params}) = TestRuntime
 
         # `InexactError` boxes its arguments in a tuple (#904)
         function bool(out, x)
@@ -3004,7 +2999,7 @@ end
         target = MetalCompilerTarget(; macos=v"12.2", metal=v"3.0", air=v"3.0")
         job = CompilerJob(source, CompilerConfig(target, mod.Params(); kernel=true))
 
-        @test @filecheck implicit_check_not=["{{(load|store) atomic|atomicrmw|cmpxchg}}", "call {{.*}}@test_malloc"] begin
+        @test @filecheck implicit_check_not=["{{(load|store) atomic|atomicrmw|cmpxchg}}"] begin
             @check "define void @_Z"
             @check "call void @llvm.trap()"
             GPUCompiler.code_llvm(stdout, job; dump_module=true)
@@ -3017,18 +3012,15 @@ end
     # reference other objects
     mod = @eval module $(gensym())
         using ..GPUCompiler
-        import ..ExternalAllocatorRuntime, ..Metal
+        import ..TestRuntime, ..Metal
         struct Params <: GPUCompiler.AbstractCompilerParams
             table::Bool     # use the `:table` relocation strategy, as Metal.jl does
         end
-        GPUCompiler.runtime_module(::CompilerJob{<:Any,Params}) = ExternalAllocatorRuntime
+        GPUCompiler.runtime_module(::CompilerJob{<:Any,Params}) = TestRuntime
         GPUCompiler.relocation_lowering(job::CompilerJob{<:Any,Params}) =
             job.config.params.table ? (:table) : (:bake)
         GPUCompiler.kernel_state_type(job::CompilerJob{<:Any,Params}) =
             job.config.params.table ? Metal.TableKernelState : Nothing
-        GPUCompiler.isintrinsic(job::CompilerJob{MetalCompilerTarget,Params}, fn::String) =
-            fn == "test_malloc" ||
-            @invoke GPUCompiler.isintrinsic(job::CompilerJob{MetalCompilerTarget}, fn::String)
 
         mutable struct Counter
             x::Int

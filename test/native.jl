@@ -3964,7 +3964,7 @@ end
 end
 
 @testset "runtime functions from overlay methods" begin
-    # runtime library functions (`signal_exception`, `malloc`, ...) should be resolved
+    # runtime library functions like `signal_exception` should be resolved
     # through the job's method table, so that back-ends can keep GPU-only code out of
     # the global method table (JuliaGPU/GPUCompiler.jl#611)
     isdefined(Native.Runtime, :signal_exception) ||
@@ -4451,4 +4451,222 @@ end
         @check_not "julia.gpu.alloca"
         Native.code_llvm(mod.empty_scratch, Tuple{})
     end
+end
+
+@testset "object allocations" begin
+    mod = @eval module $(gensym())
+        mutable struct Counter
+            x::Int
+        end
+        struct Counters
+            a::Counter
+            b::Counter
+            c::Counter
+        end
+        @noinline total(cs::Counters) = cs.a.x + cs.b.x + cs.c.x
+        @noinline bump!(c::Counter) = (c.x += 1; c)
+        @noinline counter(x) = Counter(x)
+
+        # objects reachable through an aggregate passed to a function that isn't inlined
+        function aggregate(out, x)
+            unsafe_store!(out, total(Counters(Counter(x), Counter(2x), Counter(3x))))
+            return
+        end
+
+        # a fresh object per iteration, which doesn't outlive the iteration
+        function loop(out, x)
+            acc = 0
+            for i in 1:1000
+                acc += bump!(Counter(x + i)).x
+            end
+            unsafe_store!(out, acc)
+            return
+        end
+
+        # objects returned by a function that isn't inlined, both live at once
+        function returned(out, x)
+            a = counter(x)
+            b = counter(2x)
+            bump!(ifelse(isodd(x), b, a))
+            unsafe_store!(out, 10a.x + b.x)
+            return
+        end
+
+        # objects returned from a recursive function
+        @noinline function chain(n, c)
+            n == 0 && return c
+            return chain(n - 1, Counter(n + c.x))
+        end
+        function recursive(out, x)
+            unsafe_store!(out, chain(x, Counter(0)).x)
+            return
+        end
+
+        # an object returned from the compiled function
+        make(x) = counter(x)
+
+        # an object that outlives the loop iteration that allocates it
+        function carried(out, x)
+            c = counter(x)
+            for i in 1:x
+                d = counter(i)
+                d.x += c.x
+                c = d
+            end
+            unsafe_store!(out, c.x)
+            return
+        end
+    end
+
+    function run(f, x)
+        job, _ = Native.create_job(f, (Ptr{Int}, Int); kernel=true, jlruntime=false)
+        obj, entry = JuliaContext() do ctx
+            GPUCompiler.compile(:obj, job) do obj, meta
+                Vector{UInt8}(codeunits(obj)), meta.entry.name
+            end
+        end
+        out = Ref(0)
+        fptr, lljit, _ = Native.load(obj, entry, GPUCompiler.Relocations())
+        @dispose lljit=lljit begin
+            ccall(fptr, Cvoid, (Ptr{Int}, Int), out, x)
+        end
+        return out[]
+    end
+
+    @test run(mod.aggregate, 7) == 42
+    @test run(mod.loop, 7) == sum(7 + i + 1 for i in 1:1000)
+    @test run(mod.returned, 7) == 10 * 7 + 2 * 7 + 1
+    @test run(mod.returned, 8) == 10 * 9 + 2 * 8
+
+    # objects that need storage beyond what the kernel can provide are rejected
+    @test_throws "unsupported allocation of an object that may outlive the loop iteration" run(mod.carried, 3)
+    @test_throws "unsupported allocation of an object in a recursive function" run(mod.recursive, 3)
+    job, _ = Native.create_job(mod.make, (Int,); jlruntime=false)
+    @test_throws "unsupported allocation of an object that is returned from the compiled function" JuliaContext() do ctx
+        GPUCompiler.compile(:llvm, job)
+    end
+end
+
+@testset "object allocation lowering" begin
+    JuliaContext(supports_typed_pointers) && return
+
+    function lower(inspect, ir)
+        job, _ = Native.create_job(identity, (Nothing,); jlruntime=false)
+        JuliaContext() do ctx
+            mod = parse(LLVM.Module, ir)
+            GPUCompiler.lower_object_allocations!(job, mod)
+            verify(mod)
+            inspect(mod)
+        end
+    end
+
+    # Rejected allocations must leave valid IR until validation reports the error.
+    lower(ir) = lower(ir) do mod
+        errors = String[]
+        for f in mod.functions, bb in f.blocks, inst in bb.instructions
+            inst isa LLVM.CallInst || continue
+            callee = inst.called_operand
+            callee isa LLVM.Function && callee.name == GPUCompiler.THREAD_ALLOCATION_MARKER || continue
+            push!(errors, GPUCompiler.static_assert_message(inst))
+        end
+        errors
+    end
+
+    alloc = "declare ptr @julia.gpu.alloc_object(i64)"
+
+    # A tail call could discard the caller's stack before reading the object.
+    lower("""
+        $alloc
+        define internal i64 @read(ptr %p) {
+          %x = load i64, ptr %p
+          ret i64 %x
+        }
+        define i64 @owner(i64 %x) {
+          %p = call ptr @julia.gpu.alloc_object(i64 16)
+          store i64 %x, ptr %p
+          %y = tail call i64 @read(ptr %p)
+          ret i64 %y
+        }""") do mod
+        call = only(inst for inst in mod.functions["owner"].entry.instructions
+                    if inst isa LLVM.CallInst)
+        @test !call.tailcall
+    end
+
+    @test lower("""
+        $alloc
+        define void @owner(i64 %n) {
+          %p = call ptr @julia.gpu.alloc_object(i64 %n)
+          ret void
+        }""") == ["with a size that isn't constant"]
+
+    # returned from the compiled function, but not directly
+    @test lower("""
+        $alloc
+        define ptr @owner(i1 %c) {
+          %p = call ptr @julia.gpu.alloc_object(i64 16)
+          %q = select i1 %c, ptr %p, ptr null
+          ret ptr %q
+        }""") == ["that is returned from the compiled function"]
+
+    # returned as an integer
+    @test lower("""
+        $alloc
+        define i64 @owner() {
+          %p = call ptr @julia.gpu.alloc_object(i64 16)
+          %a = ptrtoint ptr %p to i64
+          ret i64 %a
+        }""") == ["that is returned from the compiled function"]
+
+    # returned through memory the caller provides
+    @test lower("""
+        $alloc
+        define void @owner(ptr sret({ ptr }) %out) {
+          %p = call ptr @julia.gpu.alloc_object(i64 16)
+          store ptr %p, ptr %out
+          ret void
+        }""") == ["that is returned from the compiled function"]
+
+    # escaping from a recursive entry point
+    @test lower("""
+        $alloc
+        define void @owner(ptr %out, i64 %n) {
+          %p = call ptr @julia.gpu.alloc_object(i64 16)
+          store ptr %p, ptr %out
+          %c = icmp eq i64 %n, 0
+          br i1 %c, label %done, label %recurse
+        recurse:
+          %m = sub i64 %n, 1
+          call void @owner(ptr %out, i64 %m)
+          br label %done
+        done:
+          ret void
+        }""") == ["in a recursive function"]
+
+    # returned from a variadic function
+    @test lower("""
+        $alloc
+        define internal ptr @ctor(i64 %x, ...) {
+          %p = call ptr @julia.gpu.alloc_object(i64 16)
+          store i64 %x, ptr %p
+          ret ptr %p
+        }
+        define void @owner(ptr %out) {
+          %p = call ptr (i64, ...) @ctor(i64 1, i64 2)
+          store ptr %p, ptr %out
+          ret void
+        }""") == ["in a variadic function"]
+
+    # returned from a function that is used other than by calling it
+    @test lower("""
+        $alloc
+        declare void @use(ptr)
+        define internal ptr @ctor() {
+          %p = call ptr @julia.gpu.alloc_object(i64 16)
+          ret ptr %p
+        }
+        define void @owner(ptr %out) {
+          %p = call ptr @ctor() [ "deopt"(ptr @ctor) ]
+          store ptr %p, ptr %out
+          ret void
+        }""") == ["in a function that isn't only called directly"]
 end

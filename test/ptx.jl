@@ -136,8 +136,7 @@ end
         PTX.code_llvm(mod.kernel, types; backend, kernel=true, debug_level=1)
     end
 
-    # sites in runtime functions that optimization introduces calls to (`gc_pool_alloc`,
-    # which reports running out of memory) are numbered along with the kernel's
+    # allocating an object can't fail, so it doesn't add a site
     mod = @eval module $(gensym())
         import ..GPUCompiler
         mutable struct Box
@@ -152,8 +151,7 @@ end
     end
     _, meta = PTX.code_execution(mod.kernel, Tuple{Ptr{Int},Int};
                                  backend, exception_sites=true, debug_level=1)
-    @test length(meta.exception_sites) == 2
-    @test GPUCompiler.ExceptionSite("Error", "reason", []) in meta.exception_sites
+    @test meta.exception_sites == [GPUCompiler.ExceptionSite("Error", "reason", [])]
 end
 
 @testset "exception sites in a fresh session" begin
@@ -1218,7 +1216,7 @@ end
     @test "We did not crash!" != ""
 end
 
-@testset "runtime functions called by GC lowering" begin
+@testset "runtime functions are linked once" begin
     mod = @eval module $(gensym())
         mutable struct Box
             x::Int
@@ -1232,7 +1230,7 @@ end
     end
     types = Tuple{Ptr{Int},Int}
 
-    # `gc_pool_alloc` and the reporting functions it calls are linked once, and internalized
+    # the reporting functions are linked once, and internalized
     @test @filecheck begin
         @check_not ".visible .func"
         @check ".visible .entry"
@@ -1245,7 +1243,7 @@ end
     mod = @eval module $(gensym())
         using ..GPUCompiler
 
-        # a runtime whose `signal_exception` allocates, so needs `gc_pool_alloc` too
+        # a runtime whose `signal_exception` allocates
         module AllocatingRuntime
             mutable struct Box
                 x::Int
@@ -1255,8 +1253,6 @@ end
                 unsafe_store!(Ptr{Int}(Int(0xDEADBEEF)), value(Box(42)))
                 return
             end
-            malloc(sz) = ccall("extern test_malloc", llvmcall, Ptr{Cvoid}, (Csize_t,), sz)
-            report_oom(sz) = return
             report_exception(ex) = return
             report_exception_name(ex) = return
             report_exception_frame(idx, func, file, line) = return
@@ -1274,10 +1270,10 @@ end
     source = methodinstance(typeof(mod.kernel), Tuple{Int}, Base.get_world_counter())
     target = PTXCompilerTarget(; cap=v"7.0", backend)
     job = CompilerJob(source, CompilerConfig(target, mod.Params(); kernel=true, validate=false))
+    # its object gets thread-private storage, like the kernel's
     @test @filecheck begin
-        @check_not "declare {{.*}}@gpu_gc_pool_alloc"
-        @check "call {{.*}}@test_malloc"
-        @check_not "declare {{.*}}@gpu_gc_pool_alloc"
+        @check "alloca"
+        @check_not "julia.gpu.alloc_object"
         GPUCompiler.code_llvm(stdout, job; dump_module=true)
     end
 end
@@ -1308,7 +1304,7 @@ end
         @check_not "julia.pop_gc_frame"
         @check_not "julia.get_gc_frame_slot"
         @check_not "julia.new_gc_frame"
-        @check "gpu_gc_pool_alloc"
+        @check "__local_depot"
         PTX.code_native(mod.kernel, Tuple{Int}; backend)
     end
 
@@ -1329,7 +1325,7 @@ end
 
     @test @filecheck begin
         @check_label ".visible .func {{(julia|j)_ref_kernel[0-9_]*}}"
-        @check_not "gpu_gc_pool_alloc"
+        @check_not "__local_depot"
         PTX.code_native(mod.ref_kernel, Tuple{Ptr{Int64}, Int}; backend)
     end
 
@@ -1575,7 +1571,7 @@ end
     @test @filecheck begin
         @check_label "define void @{{(julia|j)_kernel_[0-9]+}}"
         @check_not "jl_box_float32"
-        @check_not "gpu_gc_pool_alloc"
+        @check_not "alloca"
         PTX.code_llvm(mod.kernel, Tuple{Float32,Ptr{Float32}}; backend, dump_module=true)
     end
     PTX.code_native(devnull, mod.kernel, Tuple{Float32,Ptr{Float32}}; backend)
