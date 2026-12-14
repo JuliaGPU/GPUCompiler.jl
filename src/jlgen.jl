@@ -1052,20 +1052,20 @@ function compile_method_instance(@nospecialize(job::CompilerJob))
     end
     params = Base.CodegenParams(; cgparams...)
 
-    # generate IR
-    ts_mod = ThreadSafeModule("start")
-    GC.@preserve lookup_cb begin
-        # configure the module
-        ts_mod() do mod
-            mod.triple = llvm_triple(job.config.target)
-            dl = julia_datalayout(job.config.target)
-            if dl !== nothing
-                @dispose dl=dl begin
-                    mod.datalayout = dl
-                end
-            end
+    # Looking up the data layout can take a Julia lock and resume on a different
+    # thread. Do this before wrapping the module, so we never yield while holding
+    # the thread-owned mutex of an ORC context.
+    triple = llvm_triple(job.config.target)
+    dl = julia_datalayout(job.config.target)
+    mod = LLVM.Module("start")
+    mod.triple = triple
+    if dl !== nothing
+        @dispose dl=dl begin
+            mod.datalayout = dl
         end
-
+    end
+    ts_mod = ThreadSafeModule(mod)
+    GC.@preserve lookup_cb begin
         # the native code moves the module out of `ts_mod` into a thread-safe module of its
         # own (or, from Julia 1.14, uses `ts_mod` as is), which `jl_get_llvm_module` returns.
         native_code = if VERSION >= v"1.12.0-DEV.1823"
