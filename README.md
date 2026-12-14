@@ -67,7 +67,7 @@ NVPTX_LLVM_Backend_jll). The experimental `llvmgpu` toolchain instead moves the 
 every top-level job for a GPU target (PTX, GCN, SPIR-V, Metal and BPF) to libLLVMGPU, a
 newer, standalone LLVM from LLVMGPU_jll, once it is linked and post-processed (e.g. by
 `finish_linked_module!`), and optimizes it there with
-[JuliaIR.jl](https://github.com/JuliaLLVM/JuliaIR.jl)'s ports of Julia's passes.
+[JuliaIR.jl](https://github.com/JuliaCompilers/JuliaIR.jl)'s ports of Julia's passes.
 libLLVMGPU then also generates code for the PTX, GCN, SPIR-V and BPF targets, except for
 the alternative code generators: libNVVM (`backend=:nvvm`), which gets the optimized code
 downgraded with LLVMDowngrader_jll, and the Khronos SPIR-V translator (`backend=:khronos`).
