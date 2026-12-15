@@ -246,12 +246,15 @@ end
             return
         end
     end
-    @test @filecheck begin
+    # on Julia 1.11, `PropagateJuliaAddrspaces` lifts the pointers to the boxes into the
+    # alloca address space with a bitcast, which is invalid IR when that address space is
+    # not the generic one, as on AMDGPU
+    @test @filecheck(begin
         @check_label "define amdgpu_kernel void @{{.*}}kernel"
         @check_not "load atomic"
         @check_not "load volatile"
         GCN.code_llvm(mod.kernel, Tuple{Ptr{Float64},Ptr{Float64}}; kernel=true)
-    end
+    end) skip=(v"1.11-" <= VERSION < v"1.12-")
 end
 
 @testset "kernel calling convention" begin
