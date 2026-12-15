@@ -300,7 +300,17 @@ end
 function locked_logstate()
     min_level = Base.CoreLogging.current_logstate().min_enabled_level
     io = IOContext(Core.stderr, :color=>STDERR_HAS_COLOR[])
-    return Base.CoreLogging.LogState(Logging.ConsoleLogger(io, min_level))
+    logger = Logging.ConsoleLogger(io, min_level)
+    @static if VERSION < v"1.11-"
+        # Before Julia 1.11 ScopedValues.jl has nowhere to keep the dynamic scope but the
+        # task's logger, so a bare logger would unset every scoped value for as long as
+        # the lock is held, among them those of a sibling compiler that calls back in.
+        scope = ScopedValues.current_scope()
+        if scope !== nothing
+            logger = ScopedValues.ScopePayloadLogger(logger, scope)
+        end
+    end
+    return Base.CoreLogging.LogState(logger)
 end
 
 macro unlocked(ex)

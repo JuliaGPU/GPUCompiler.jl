@@ -45,6 +45,7 @@ const HAS_INTEGRATED_CACHE = VERSION >= v"1.11.0-DEV.1552"
 # `CompilerCaching.`.
 import CompilerCaching
 
+import ScopedValues
 using ScopedValues: ScopedValue, with
 
 # The hook installed by `with_compile_hook` and the `@device_code_*` macros. Declared
