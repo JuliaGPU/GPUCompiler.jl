@@ -3113,6 +3113,27 @@ end
     end
 end
 
+@testset "type tag loads" begin
+    # Julia reads type tags with volatile atomic loads, which are meaningless without a GC
+    # and used to keep dead loads of boxed constants alive (JuliaGPU/CUDA.jl#3694)
+    mod = @eval module $(gensym())
+        function kernel(y, x)
+            unsafe_store!(y, ifelse(unsafe_load(x) > 0.5f0, 1f0, Int32(2)))
+            return
+        end
+    end
+    # before LLVM 17, Metal kernels cannot embed boxed constants
+    if LLVM.version() >= v"17"
+        @test @filecheck begin
+            @check_label "define void @{{.*}}kernel"
+            @check_not "load atomic"
+            @check_not "load volatile"
+            Metal.code_llvm(mod.kernel,
+                            Tuple{Core.LLVMPtr{Float32,1},Core.LLVMPtr{Float32,1}}; kernel=true)
+        end
+    end
+end
+
 @testset "LLVM atomics" begin
     # atomics in user code (e.g. UnsafeAtomics' `load`/`store!`) keep their ordering, while
     # Julia's `unordered` heap-reference accesses, which AIR cannot express when they are of

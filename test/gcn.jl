@@ -237,6 +237,23 @@ end
     @test validate_atomics(cluster; backend=:external) == ""
 end
 
+@testset "type tag loads" begin
+    # Julia reads type tags with volatile atomic loads, which are meaningless without a GC
+    # and used to keep dead loads of boxed constants alive (JuliaGPU/CUDA.jl#3694)
+    mod = @eval module $(gensym())
+        function kernel(y, x)
+            unsafe_store!(y, ifelse(unsafe_load(x) > 0.5, 1.0, 2))
+            return
+        end
+    end
+    @test @filecheck begin
+        @check_label "define amdgpu_kernel void @{{.*}}kernel"
+        @check_not "load atomic"
+        @check_not "load volatile"
+        GCN.code_llvm(mod.kernel, Tuple{Ptr{Float64},Ptr{Float64}}; kernel=true)
+    end
+end
+
 @testset "kernel calling convention" begin
     mod = @eval module $(gensym())
         kernel() = return
