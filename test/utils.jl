@@ -82,6 +82,20 @@ safe_log() = GPUCompiler.@safe_debug "safe_log"
     end
 end
 
+# A function under `@locked` runs with a logger of its own, and the task's logger is also
+# where ScopedValues.jl keeps the dynamic scope before Julia 1.11.
+const locked_scoped_value = GPUCompiler.ScopedValues.ScopedValue(0)
+GPUCompiler.@locked function locked_scoped_read()
+    return locked_scoped_value[]
+end
+
+@testset "scoped values under the codegen lock" begin
+    @test locked_scoped_read() == 0
+    @test GPUCompiler.ScopedValues.with(locked_scoped_read, locked_scoped_value => 1) == 1
+    # and the scope is the caller's again afterwards
+    @test locked_scoped_value[] == 0
+end
+
 @testset "mangling" begin
     using demumble_jll
 
