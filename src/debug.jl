@@ -131,3 +131,56 @@ function normalize_chains!(chains::Vector{StackTraces.StackTrace}, limit::Int)
     length(chains) > limit && resize!(chains, limit)
     return chains
 end
+
+
+# Julia records the source files of Base relative to its `base` directory (e.g. `int.jl`), and
+# those of the standard libraries by their absolute path on the machine that built Julia, both
+# with `.` as the directory. When JIT-compiling host code, Julia 1.14+ points these at the
+# installed sources (JuliaLang/julia#63645, #63780), but `jl_emit_native`, which emits GPU
+# code, does so for an image and keeps the recorded paths. Resolve them the same way here, so
+# that profilers and debuggers can find the sources (JuliaGPU/CUDA.jl#2460).
+#
+# Julia only resolves relative names in Base and Core, as user code can pick arbitrary names
+# (e.g. with `include_string`). That is no longer known here, so a relative name is resolved
+# when Base has a file by that name, and user code with such a name is shown as that file.
+#
+# Only files used by function and instruction locations are resolved, which is what line
+# tables and profilers need.
+function resolve_source_paths!(mod::LLVM.Module)
+    files = Set{LLVM.DIFile}()
+    function record!(scope)
+        scope === nothing && return
+        file = LLVM.file(scope)
+        file === nothing || push!(files, file)
+        return
+    end
+    for f in mod.functions
+        record!(LLVM.subprogram(f))
+        for bb in f.blocks, inst in bb.instructions
+            loc = LLVM.debug_location(inst)
+            while loc !== nothing
+                record!(LLVM.scope(loc))
+                loc = LLVM.inlined_at(loc)
+            end
+        end
+    end
+
+    base = normpath(Sys.BINDIR, Base.DATAROOTDIR, "julia", "base")
+    for file in files
+        name = LLVM.filename(file)
+        (name === nothing || LLVM.directory(file) != ".") && continue
+        # the filename and directory are the first two operands. DIFiles are uniqued, so
+        # this updates every scope that refers to the file.
+        path = Base.fixup_stdlib_path(name)
+        if path != name && isabspath(path)
+            # standard libraries, and the Compiler on Julia 1.12+
+            file.operands[1] = MDString(path)
+            file.operands[2] = MDString(dirname(path))
+        elseif !isabspath(name) && isfile(joinpath(base, name))
+            # keep the name as recorded, which is what source annotations in `code_llvm`
+            # and `code_native` print
+            file.operands[2] = MDString(base)
+        end
+    end
+    return
+end

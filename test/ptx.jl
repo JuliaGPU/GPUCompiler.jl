@@ -632,6 +632,49 @@ end
     @test only(eachmatch(r"!\"Dwarf Version\", i32 (\d+)", ir))[1] == "2"
 end
 
+@testset "source paths in debug info" begin
+    # Julia records Base files relative to its `base` directory, and standard library files
+    # by their path on the machine that built Julia. Both should point at the installed
+    # sources (JuliaGPU/CUDA.jl#2460).
+    mod = @eval module $(gensym())
+        import Random
+        kernel(p, x) = (unsafe_store!(p, Random.XoshiroSimd._rotl45(x + 1)); nothing)
+    end
+    ir = sprint() do io
+        PTX.code_llvm(io, mod.kernel, Tuple{Ptr{UInt64},UInt64}; backend, dump_module=true,
+                      target_debuginfo=true, raw=true, debuginfo=:source)
+    end
+    # LLVM prints a backslash in metadata strings as `\\`, and other unprintable bytes
+    # (including those of non-ASCII characters) as `\XX`
+    function unescape(s)
+        io = IOBuffer()
+        for m in eachmatch(r"\\(\\|[0-9A-Fa-f]{2})|[^\\]+", s)
+            esc = m[1]
+            if esc === nothing
+                print(io, m.match)
+            else
+                write(io, esc == "\\" ? UInt8('\\') : parse(UInt8, esc; base=16))
+            end
+        end
+        return String(take!(io))
+    end
+    files = [(unescape(m[1]), unescape(m[2]))
+             for m in eachmatch(r"!DIFile\(filename: \"([^\"]+)\", directory: \"([^\"]*)\"", ir)]
+    for name in ("int.jl", "XoshiroSimd.jl")
+        matches = filter(((f, _),) -> basename(f) == name, files)
+        @test !isempty(matches)
+        @test all(((f, d),) -> isabspath(joinpath(d, f)) && isfile(joinpath(d, f)), matches)
+    end
+    # Base files keep their recorded name, which is what `code_llvm` prints, while standard
+    # library files get the installed path, with the directory it is in (unless Julia was
+    # built where it is installed, and already recorded that path)
+    @test any(((f, _),) -> f == "int.jl", files)
+    if normpath(Sys.BUILD_STDLIB_PATH) != normpath(Sys.STDLIB)
+        @test all(((f, d),) -> d == dirname(f),
+                  filter(((f, _),) -> basename(f) == "XoshiroSimd.jl", files))
+    end
+end
+
 @testset "Julia value global names" begin
     # Julia's external codegen can name the declaration for this Symbol with `#`.
     # The final PTX path must see the sanitized Julia value global, not the original

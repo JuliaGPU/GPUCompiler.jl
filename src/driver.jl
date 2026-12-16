@@ -470,6 +470,9 @@ end
     # since those modules have been finalized themselves, and we don't want to re-finalize.
     entry = finish_module!(job, ir, entry)
 
+    # point the debug info of Base and stdlib sources at the installed files
+    job.config.strip || resolve_source_paths!(ir)
+
     # deferred code generation
     has_deferred_jobs = job.config.toplevel && haskey(ir.functions, "deferred_codegen")
     jobs = Dict{CompilerJob, String}(job => entry_fn)
