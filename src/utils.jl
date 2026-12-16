@@ -60,7 +60,8 @@ function Base.getproperty(lazy_mod::LazyModule, sym::Symbol)
     if mod === nothing
         error("This functionality requires the $(pkg.name) package, which should be installed and loaded first.")
     end
-    getfield(mod, sym)
+    # the package may have been loaded after the world the compiler runs in
+    Base.invokelatest(getglobal, mod, sym)
 end
 
 

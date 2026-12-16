@@ -25,7 +25,7 @@ Base.@kwdef struct PTXCompilerTarget <: AbstractCompilerTarget
     # the back-end generating PTX from the optimized LLVM IR:
     #   :nvptx  - LLVM's NVPTX back-end
     #   :nvvm   - NVIDIA's libNVVM from CUDA 13.5 or later, through NVVM.jl, which has to
-    #             be loaded. libNVVM emits its newest PTX ISA, so `ptx` only gates the
+    #             be loaded (before freezing a `compiler_world`). libNVVM emits its newest PTX ISA, so `ptx` only gates the
     #             features the IR uses. It also generates LTO-IR as object code
     #             (`compile(:obj, job)`). nvJitLink links it as a whole program, so
     #             kernels are kept in `llvm.used`. LTO-IR for architectures before
@@ -387,7 +387,7 @@ end
                  object code (LTO-IR) requires the NVVM back-end (`backend=:nvvm`).""")
     end
 
-    if !isavailable(NVPTX_LLVM_Backend_jll) || !NVPTX_LLVM_Backend_jll.is_available()
+    if !isavailable(NVPTX_LLVM_Backend_jll) || !Base.invokelatest(NVPTX_LLVM_Backend_jll.is_available)
         error("NVPTX LLVM back-end not loaded; cannot compile to PTX.")
     end
     backend = ExternalBackend(NVPTX_LLVM_Backend_jll.libnvptx, "NVPTX")

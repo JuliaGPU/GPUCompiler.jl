@@ -269,7 +269,7 @@ const AMDGPUObjectFile = Cint(1)
               "expected :external or :inprocess.")
     end
 
-    if !isavailable(AMDGPU_LLVM_Backend_jll) || !AMDGPU_LLVM_Backend_jll.is_available()
+    if !isavailable(AMDGPU_LLVM_Backend_jll) || !Base.invokelatest(AMDGPU_LLVM_Backend_jll.is_available)
         error("The :external GCN back-end requires AMDGPU_LLVM_Backend_jll, which " *
               "should be installed and loaded first.")
     end
