@@ -1272,11 +1272,18 @@ end
                         dump_module=true)
     end
 
-    # `dump_module=true` disables `only_entry`, which would skip deferred codegen
     asm = sprint(io->SPIRV.code_native(io, mod.kernel, Tuple{Ptr{Float64}};
                                        backend, kernel=true, dump_module=true))
     @test occursin("OpEntryPoint Kernel", asm)
     @test count("= OpFunction ", asm) == 1
+
+    # showing only the entry point still has to resolve the request: SPIR-V can't express
+    # the indirect call through the unresolved `deferred_codegen` marker
+    asm = sprint(io->SPIRV.code_native(io, mod.kernel, Tuple{Ptr{Float64}};
+                                       backend, kernel=true))
+    @test occursin("OpEntryPoint Kernel", asm)
+    @test !occursin("deferred_codegen", asm)
+    @test occursin("OpFMul", asm)
 end
 
 @testset "replace i128 allocas" begin
