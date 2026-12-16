@@ -1064,27 +1064,34 @@ function compile_method_instance(@nospecialize(job::CompilerJob))
 
         # the native code moves the module out of `ts_mod` into a thread-safe module of its
         # own (or, from Julia 1.14, uses `ts_mod` as is), which `jl_get_llvm_module` returns.
-        native_code = if VERSION >= v"1.12.0-DEV.1823"
-            codeinfos = Any[]
-            for (ci′, src) in codeinfo_pairs
-                # each item in the list is a CodeInstance followed by a CodeInfo
-                # indicating something to compile
-                push!(codeinfos, ci′::CodeInstance)
-                push!(codeinfos, src::CodeInfo)
-            end
-            if JL_EMIT_NATIVE_TAKES_CI_ORDER
-                @ccall jl_emit_native(codeinfos::Vector{Any}, C_NULL::Ptr{Cvoid}, ts_mod::LLVM.API.LLVMOrcThreadSafeModuleRef, Ref(params)::Ptr{Base.CodegenParams}, #=extern linkage=# false::Cint)::Ptr{Cvoid}
+        native_code = try
+            if VERSION >= v"1.12.0-DEV.1823"
+                codeinfos = Any[]
+                for (ci′, src) in codeinfo_pairs
+                    # each item in the list is a CodeInstance followed by a CodeInfo
+                    # indicating something to compile
+                    push!(codeinfos, ci′::CodeInstance)
+                    push!(codeinfos, src::CodeInfo)
+                end
+                if JL_EMIT_NATIVE_TAKES_CI_ORDER
+                    @ccall jl_emit_native(codeinfos::Vector{Any}, C_NULL::Ptr{Cvoid}, ts_mod::LLVM.API.LLVMOrcThreadSafeModuleRef, Ref(params)::Ptr{Base.CodegenParams}, #=extern linkage=# false::Cint)::Ptr{Cvoid}
+                else
+                    @ccall jl_emit_native(codeinfos::Vector{Any}, ts_mod::LLVM.API.LLVMOrcThreadSafeModuleRef, Ref(params)::Ptr{Base.CodegenParams}, #=extern linkage=# false::Cint)::Ptr{Cvoid}
+                end
+            elseif VERSION >= v"1.12.0-DEV.1667"
+                ccall(:jl_create_native, Ptr{Cvoid},
+                    (Vector{MethodInstance}, LLVM.API.LLVMOrcThreadSafeModuleRef, Ptr{Base.CodegenParams}, Cint, Cint, Cint, Csize_t, Ptr{Cvoid}),
+                    [job.source], ts_mod, Ref(params), CompilationPolicyExtern, #=imaging mode=# 0, #=external linkage=# 0, job.world, Base.unsafe_convert(Ptr{Nothing}, lookup_cb))
             else
-                @ccall jl_emit_native(codeinfos::Vector{Any}, ts_mod::LLVM.API.LLVMOrcThreadSafeModuleRef, Ref(params)::Ptr{Base.CodegenParams}, #=extern linkage=# false::Cint)::Ptr{Cvoid}
+                ccall(:jl_create_native, Ptr{Cvoid},
+                    (Vector{MethodInstance}, LLVM.API.LLVMOrcThreadSafeModuleRef, Ptr{Base.CodegenParams}, Cint, Cint, Cint, Csize_t),
+                    [job.source], ts_mod, Ref(params), CompilationPolicyExtern, #=imaging mode=# 0, #=external linkage=# 0, job.world)
             end
-        elseif VERSION >= v"1.12.0-DEV.1667"
-            ccall(:jl_create_native, Ptr{Cvoid},
-                (Vector{MethodInstance}, LLVM.API.LLVMOrcThreadSafeModuleRef, Ptr{Base.CodegenParams}, Cint, Cint, Cint, Csize_t, Ptr{Cvoid}),
-                [job.source], ts_mod, Ref(params), CompilationPolicyExtern, #=imaging mode=# 0, #=external linkage=# 0, job.world, Base.unsafe_convert(Ptr{Nothing}, lookup_cb))
-        else
-            ccall(:jl_create_native, Ptr{Cvoid},
-                (Vector{MethodInstance}, LLVM.API.LLVMOrcThreadSafeModuleRef, Ptr{Base.CodegenParams}, Cint, Cint, Cint, Csize_t),
-                [job.source], ts_mod, Ref(params), CompilationPolicyExtern, #=imaging mode=# 0, #=external linkage=# 0, job.world)
+        finally
+            # codegen is done with the lookup callback. don't keep the cache alive through
+            # its globals, which end up in GPUCompiler's own package image.
+            _lookup_cache[] = nothing
+            _method_instances[] = nothing
         end
         @assert native_code != C_NULL
 

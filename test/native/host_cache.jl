@@ -4,17 +4,9 @@
 # loading it added that code to the native cache (JuliaGPU/KernelAbstractions.jl#1008).
 
 # the code in the native cache, which is what the host executes
-function native_code_instances(mi)
-    cis = Core.CodeInstance[]
-    ci = isdefined(mi, :cache) ? mi.cache : nothing
-    while ci !== nothing
-        if !hasfield(Core.CodeInstance, :owner) || ci.owner === nothing
-            push!(cis, ci)
-        end
-        ci = isdefined(ci, :next) ? ci.next : nothing
-    end
-    return cis
-end
+native_code_instances(mi) =
+    filter(ci -> !hasfield(Core.CodeInstance, :owner) || ci.owner === nothing,
+           code_instances(mi))
 
 precompile_test_harness("Device code and the host's cache") do load_path
     create_standalone(load_path, "NativeCompiler", "native.jl")

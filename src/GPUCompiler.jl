@@ -98,9 +98,9 @@ include("precompile.jl")
 
 function __init__()
     STDERR_HAS_COLOR[] = get(stderr, :color, false)
-    empty!(session_results_cache)
-
-    @static if !HAS_INTEGRATED_CACHE
+    @static if HAS_INTEGRATED_CACHE
+        empty!(session_results_cache)
+    else
         # CodeInstances created by GPUCompiler's precompile workload are process-local.
         reset_code_caches!()
     end
