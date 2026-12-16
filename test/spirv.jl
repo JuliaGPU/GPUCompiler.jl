@@ -1163,6 +1163,23 @@ end
     end
 end
 
+@testset "type tag loads" begin
+    # Julia reads type tags with volatile atomic loads, which are meaningless without a GC
+    # and used to keep dead loads of boxed constants alive (JuliaGPU/CUDA.jl#3694)
+    mod = @eval module $(gensym())
+        function kernel(y, x)
+            unsafe_store!(y, ifelse(unsafe_load(x) > 0.5, 1.0, 2))
+            return
+        end
+    end
+    @test @filecheck begin
+        @check_label "define spir_kernel void @{{.*}}kernel"
+        @check_not "load atomic"
+        @check_not "load volatile"
+        SPIRV.code_llvm(mod.kernel, Tuple{Ptr{Float64},Ptr{Float64}}; backend, kernel=true)
+    end
+end
+
 @testset "LLVM atomics" begin
     # atomics in user code (e.g. UnsafeAtomics' `load`/`store!`, Atomix' `get`/`set!`) are
     # selected to SPIR-V builtins, while Julia's `unordered` heap-reference accesses, which

@@ -237,6 +237,26 @@ end
     @test validate_atomics(cluster; backend=:external) == ""
 end
 
+@testset "type tag loads" begin
+    # Julia reads type tags with volatile atomic loads, which are meaningless without a GC
+    # and used to keep dead loads of boxed constants alive (JuliaGPU/CUDA.jl#3694)
+    mod = @eval module $(gensym())
+        function kernel(y, x)
+            unsafe_store!(y, ifelse(unsafe_load(x) > 0.5, 1.0, 2))
+            return
+        end
+    end
+    # on Julia 1.11, `PropagateJuliaAddrspaces` lifts the pointers to the boxes into the
+    # alloca address space with a bitcast, which is invalid IR when that address space is
+    # not the generic one, as on AMDGPU
+    @test @filecheck(begin
+        @check_label "define amdgpu_kernel void @{{.*}}kernel"
+        @check_not "load atomic"
+        @check_not "load volatile"
+        GCN.code_llvm(mod.kernel, Tuple{Ptr{Float64},Ptr{Float64}}; kernel=true)
+    end) skip=(v"1.11-" <= VERSION < v"1.12-")
+end
+
 @testset "kernel calling convention" begin
     mod = @eval module $(gensym())
         kernel() = return

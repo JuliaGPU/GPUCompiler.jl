@@ -60,6 +60,7 @@ function optimize!(@nospecialize(job::CompilerJob), mod::LLVM.Module,
             register!(pb, GPULowerCPUFeaturesPass(job))
             register!(pb, GPULowerPTLSPass(job))
             register!(pb, GPULowerGCFramePass(job, relocs))
+            register!(pb, DemoteTagLoadsPass())
             register!(pb, GPUInternalizeRuntimePass(job))
             register!(pb, GPULinkLibrariesPass(job))
             register!(pb, GPUFinishRuntimeIntrinsicsPass(job))
@@ -463,6 +464,11 @@ function buildIntrinsicLoweringPipeline(mpm, @nospecialize(job::CompilerJob), op
         end
         add!(fpm, GCInvariantVerifierPass())
         add!(fpm, LateLowerGCPass())
+        if !uses_julia_runtime(job) &&
+           job.config.target isa Union{PTXCompilerTarget,GCNCompilerTarget,
+                                       MetalCompilerTarget,SPIRVCompilerTarget}
+            add!(fpm, DemoteTagLoadsPass())
+        end
         # FinalLowerGCPass moved from a module pass to a function pass in
         # JuliaLang/julia#51081 (1.11.0-DEV.208).
         if uses_julia_runtime(job) && VERSION >= v"1.11.0-DEV.208"
@@ -727,6 +733,27 @@ function (self::LowerGCFrame)(fun::LLVM.Function)
 end
 GPULowerGCFramePass(job, relocs::Relocations) =
     FunctionPass("GPULowerGCFrame", LowerGCFrame(job, relocs); required=true)
+
+# Julia reads the type tag of an object with an `unordered` atomic load, and since
+# JuliaLang/julia#59559 a volatile one, because the GC changes the mark bits in the same
+# word. GPUs have no GC, and nothing writes the tag of an object once it has been created,
+# so make these plain loads. That lets the optimizer remove the dead ones, e.g., the type
+# checks on boxed constants, and keeps back-ends from seeing atomic loads of constant
+# globals, which the NVPTX back-end and libNVVM crash on (JuliaGPU/CUDA.jl#3694). CPU
+# targets are left alone, as their code may read objects that the host's GC is marking.
+function demote_tag_loads!(f::LLVM.Function)
+    changed = false
+    for bb in f.blocks, inst in bb.instructions
+        inst isa LLVM.LoadInst || continue
+        isatomic(inst) && inst.ordering == LLVM.AtomicOrdering.Unordered || continue
+        tbaa_type(inst) == "jtbaa_tag" || continue
+        inst.volatile = false
+        inst.ordering = LLVM.AtomicOrdering.NotAtomic
+        changed = true
+    end
+    return changed
+end
+DemoteTagLoadsPass() = FunctionPass("GPUDemoteTagLoads", demote_tag_loads!; required=true)
 
 # only allocations of objects without references to other heap objects are supported.
 #

@@ -575,6 +575,54 @@ end
     end
 end
 
+@testset "type tag loads" begin
+    # Julia reads type tags with volatile atomic loads, which are meaningless without a GC
+    # and used to keep dead loads of boxed constants alive (JuliaGPU/CUDA.jl#3694)
+    mod = @eval module $(gensym())
+        function mixed_ifelse(y, x)
+            unsafe_store!(y, ifelse(unsafe_load(x) > 0.5, 1.0, 2))
+            return
+        end
+        function live_tag(y, x)
+            unsafe_store!(y, unsafe_load(x) isa Float64 ? 1.0 : 2.0)
+            return
+        end
+        function exchange(dst, src)
+            unsafe_store!(dst, unsafe_load(src, :unordered), :unordered)
+            return
+        end
+    end
+
+    @test @filecheck begin
+        @check_label "define ptx_kernel void @{{.*}}mixed_ifelse"
+        @check_not "load atomic"
+        @check_not "load volatile"
+        PTX.code_llvm(mod.mixed_ifelse, Tuple{Ptr{Float64},Ptr{Float64}}; backend,
+                      kernel=true)
+    end
+    @test @filecheck begin
+        @check ".entry {{.*}}mixed_ifelse"
+        PTX.code_native(mod.mixed_ifelse, Tuple{Ptr{Float64},Ptr{Float64}}; backend,
+                        kernel=true)
+    end
+
+    # a tag that is needed is read with a plain load
+    @test @filecheck begin
+        @check_label "define ptx_kernel void @{{.*}}live_tag"
+        @check_not "load atomic"
+        @check "load i64"
+        @check_not "load atomic"
+        PTX.code_llvm(mod.live_tag, Tuple{Ptr{Float64},Ptr{Any}}; backend, kernel=true)
+    end
+
+    # user atomics are not affected
+    @test @filecheck begin
+        @check "load atomic i64{{.*}} unordered"
+        @check "store atomic i64{{.*}} unordered"
+        PTX.code_llvm(mod.exchange, Tuple{Ptr{Int},Ptr{Int}}; backend, kernel=true)
+    end
+end
+
 @testset "kernel functions" begin
 @testset "kernel argument attributes" begin
     mod = @eval module $(gensym())

@@ -1671,6 +1671,22 @@ end
     end
 end
 
+@testset "type tag loads" begin
+    # unlike on GPUs, native code may read objects that the host's GC is marking
+    mod = @eval module $(gensym())
+        function live_tag(y, x)
+            unsafe_store!(y, unsafe_load(x) isa Float64 ? 1.0 : 2.0)
+            return
+        end
+    end
+    for jlruntime in (true, false)
+        @test @filecheck begin
+            @check "load atomic {{.*}}i64{{.*}} unordered"
+            Native.code_llvm(mod.live_tag, Tuple{Ptr{Float64},Ptr{Any}}; jlruntime)
+        end
+    end
+end
+
 @testset "tracked pointers" begin
     mod = @eval module $(gensym())
         function kernel(a)
