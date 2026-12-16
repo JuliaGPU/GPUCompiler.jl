@@ -118,6 +118,27 @@ module LateBackend
 end
 GPUCompiler.freeze!(LateBackend.world)
 
+# a back-end whose kernels get a kernel state argument only from a method defined after its
+# compiler world. GPUCompiler adds that argument in custom LLVM passes, which LLVM.jl calls
+# from C, and which therefore have to run in the compiler world too.
+module StateBackend
+    using GPUCompiler
+    struct FrozenParams <: AbstractCompilerParams end
+    struct AmbientParams <: AbstractCompilerParams end
+    const FrozenJob = CompilerJob{NativeCompilerTarget,FrozenParams}
+    const AnyJob = CompilerJob{NativeCompilerTarget,<:Union{FrozenParams,AmbientParams}}
+    const world = GPUCompiler.FrozenWorld()
+    GPUCompiler.compiler_world(@nospecialize(job::FrozenJob)) = world
+    GPUCompiler.can_safepoint(@nospecialize(job::AnyJob)) = false
+    kernel(p) = (unsafe_store!(p, 1); return)
+    function create_job(Params)
+        config = CompilerConfig(NativeCompilerTarget(; jlruntime=true), Params(); kernel=true)
+        CompilerJob(methodinstance(typeof(kernel), Tuple{Ptr{Int}}), config)
+    end
+end
+GPUCompiler.freeze!(StateBackend.world)
+GPUCompiler.kernel_state_type(@nospecialize(job::StateBackend.AnyJob)) = Int32
+
 # types defined after the compiler world, whose printing needs late methods too
 @enum Flavor Vanilla Chocolate
 struct Cone{F}
@@ -307,6 +328,17 @@ const entry_points = [
         GPUCompiler.freeze!(LazyBackend.world)
         LazyBackend.launch(lazy)
         @test mi.cache.invoke == entry
+    end
+
+    @testset "LLVM passes" begin
+        entry_params(job) = JuliaContext() do ctx
+            ir, meta = GPUCompiler.compile(:llvm, job)
+            string.(LLVM.value_type.(LLVM.parameters(meta.entry)))
+        end
+        frozen_kernel = StateBackend.create_job(StateBackend.FrozenParams)
+        ambient_kernel = StateBackend.create_job(StateBackend.AmbientParams)
+        @test !("i32" in entry_params(frozen_kernel))
+        @test "i32" in entry_params(ambient_kernel)
     end
 
     @testset "unfreeze_compiler!" begin

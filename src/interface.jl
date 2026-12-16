@@ -445,8 +445,6 @@ that [`cached_lookup`](@ref) caches results for are those of the caller.
 
 The world can't be changed in code that runs in a generated function's generator, where
 Julia ignores `Base.invoke_in_world`, so the compiler runs in the generator's world there.
-Custom LLVM passes, which LLVM.jl calls through `@cfunction`, currently run in the latest
-world, including GPUCompiler's own.
 
 Define it for the concrete job type of the back-end's own compiler, e.g.
 `CompilerJob{PTXCompilerTarget,CUDACompilerParams}`, and not for an abstract supertype of
