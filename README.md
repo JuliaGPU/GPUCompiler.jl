@@ -53,3 +53,13 @@ last commit of a pull request:
 Back-ends are named `cuda`, `amdgpu`, `metal`, `oneapi` and `opencl` (all lowercase), or by
 their target: `ptx` for CUDA.jl, `gcn` for AMDGPU.jl, and `spirv` for both oneAPI.jl and
 OpenCL.jl.
+
+### Compiler development with Revise.jl
+
+Back-ends can run their compiler in the world they were loaded in (see
+`GPUCompiler.compiler_world`), so that packages loaded later don't make it recompile. That
+also hides changes made to the compiler with Revise.jl. To see them, call
+`GPUCompiler.unfreeze_compiler!()`, which makes every back-end run its compiler in the world
+of the caller for the rest of the session. Changes then apply to the compilations that start
+after them, but code that was compiled before is still reused, so check a change with kernels
+that weren't compiled yet, or in a new session.

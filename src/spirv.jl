@@ -577,17 +577,6 @@ end
 
 source_code(target::SPIRVCompilerTarget) = "spirv"
 
-# reimplementation that uses the SPIR-V disassembler, giving much more pleasant output
-function code_native(io::IO, job::CompilerJob{SPIRVCompilerTarget}; raw::Bool=false, dump_module::Bool=false)
-    config = CompilerConfig(job.config; strip=!raw, only_entry=!dump_module, validate=false)
-    obj = JuliaContext() do ctx
-        local obj, meta = compile(:obj, CompilerJob(job; config))
-        dispose(meta.ir)
-        obj
-    end
-    highlight(io, spirv_disassemble(obj), source_code(job.config.target))
-end
-
 
 ## SPIR-V tools
 

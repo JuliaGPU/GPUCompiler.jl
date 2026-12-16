@@ -323,6 +323,187 @@ function Base.hash(job::CompilerJob, h::UInt)
 end
 
 
+## compiler world
+
+"""
+    FrozenWorld()
+
+A world age for running a compiler in, so that it keeps using the code that was compiled for
+it, e.g. by precompilation, when methods added later invalidate that code for newer worlds. Capture it with [`freeze!`](@ref), typically at the end
+of the back-end's `__init__`, and call into the compiler with [`invoke_frozen`](@ref). Back-
+ends whose jobs are a `CompilerJob` return it from [`compiler_world`](@ref) instead, which
+GPUCompiler's entry points and [`invoke_compiler`](@ref) honor.
+
+```julia
+const initialization_world = GPUCompiler.FrozenWorld()
+
+function __init__()
+    # ...
+    GPUCompiler.freeze!(initialization_world)
+end
+```
+
+Until it is frozen, e.g. while precompiling the back-end, and after
+[`unfreeze_compiler!`](@ref), code is invoked in the world of its caller.
+"""
+mutable struct FrozenWorld
+    @atomic world::UInt     # 0 until frozen
+
+    FrozenWorld() = new(0)
+end
+
+"""
+    freeze!(world::FrozenWorld) -> FrozenWorld
+
+Capture the current world age in `world`, so that [`invoke_frozen`](@ref) runs code in it.
+Calling it again captures a later world, for the invocations that start afterwards.
+"""
+function freeze!(w::FrozenWorld)
+    @atomic :release w.world = Base.get_world_counter()
+    return w
+end
+
+# cleared by `unfreeze_compiler!`, and consulted at every invocation
+const compiler_frozen = Threads.Atomic{Bool}(true)
+
+"""
+    unfreeze_compiler!()
+
+Stop running compilers in the world they were frozen in, for the rest of the session: every
+[`FrozenWorld`](@ref), including those of back-ends loaded later, then runs code in the
+world of its caller. This is meant for developing a compiler with Revise.jl, whose changes
+would otherwise be ignored. It can be called before or after loading the back-ends, and
+can't be undone: restart Julia to freeze the compiler again. It is checked every time a
+compiler is entered, so invocations that already started keep running in the frozen world.
+
+```julia
+using Revise
+using CUDA
+import GPUCompiler
+GPUCompiler.unfreeze_compiler!()
+```
+
+Changes to the compiler then apply to the compilations that start after them, in the
+latest world. Results that were compiled or cached before a change are still used, though:
+kernels that back-ends look up through [`cached_lookup`](@ref), code stored with
+[`cached_results`](@ref), inferred code and the runtime library. Use new kernels to observe
+a change, or a new session to validate it. Without the frozen world, compilation is also
+slower in sessions that load packages which invalidate the compiler.
+"""
+function unfreeze_compiler!()
+    compiler_frozen[] = false
+    return
+end
+
+"""
+    invoke_frozen(f, world::FrozenWorld, args...; kwargs...)
+
+Call `f(args...; kwargs...)` in `world`, or in the caller's world if it isn't frozen or
+after [`unfreeze_compiler!`](@ref).
+
+Everything that `f` calls must be defined in that world, including the methods called on
+the arguments. So pass functions of the back-end, or closures created in them, and not
+functions or values whose types might have been defined later, like a callback or an `IO`
+of the caller. Return plain data, and print it (or call such a callback) after
+`invoke_frozen` returns.
+
+`f` is always called dynamically, also in the caller's world, so that code calling
+`invoke_frozen` doesn't depend on the compiler and isn't invalidated with it. Its result
+isn't inferred either: assert its type to keep the caller's code inferred.
+"""
+function invoke_frozen(f, w::FrozenWorld, args...; kwargs...)
+    world = @atomic :acquire w.world
+    if world == 0 || !compiler_frozen[]
+        world = tls_world_age()
+    end
+    Base.invoke_in_world(world, f, args...; kwargs...)
+end
+
+"""
+    compiler_world(job::CompilerJob) -> Union{Nothing,FrozenWorld}
+
+Return the world to run the compiler for `job` in: the world in which the methods that
+implement the compiler (GPUCompiler's own, and the back-end's implementation of this
+interface) are looked up. This is unrelated to `job.world`, the world in which the code
+being compiled is looked up and inferred, so kernels and overlays defined after the world
+returned here are still compiled.
+
+The default, `nothing`, runs the compiler in the world of its caller. A back-end can return
+a [`FrozenWorld`](@ref) instead, frozen at the end of its `__init__`, so that the compiler
+keeps using the code it precompiled for that world when methods added later invalidate it
+for newer worlds, rather than having to compile it again at the first compilation. Methods added to the
+compiler after that world, by packages loaded later or by editing the compiler with
+Revise.jl, are ignored when compiling the job (see [`unfreeze_compiler!`](@ref)).
+
+GPUCompiler runs the compiler in this world for [`compile`](@ref), `precompile(job)` and
+the reflection functions (`code_typed`, `code_warntype`, `code_llvm` and `code_native`, and
+through them the `@device_code_*` macros), and compiles each deferred job in its own
+`compiler_world`. Back-ends enter it with [`invoke_compiler`](@ref) for the rest of their
+compiler, e.g. what their launch path does after calling `compile`. Create the job before
+that, in the caller's world: its `world`, the method instance it compiles, and the world
+that [`cached_lookup`](@ref) caches results for are those of the caller.
+
+The world can't be changed in code that runs in a generated function's generator, where
+Julia ignores `Base.invoke_in_world`, so the compiler runs in the generator's world there.
+Custom LLVM passes, which LLVM.jl calls through `@cfunction`, currently run in the latest
+world, including GPUCompiler's own.
+
+Define it for the concrete job type of the back-end's own compiler, e.g.
+`CompilerJob{PTXCompilerTarget,CUDACompilerParams}`, and not for an abstract supertype of
+parameters that other packages subtype: those packages implement part of the interface for
+their own parameters, possibly after the back-end initialized, and their methods would be
+ignored. They can define `compiler_world` for their own job type.
+
+```julia
+const initialization_world = GPUCompiler.FrozenWorld()
+function __init__()
+    # ...
+    GPUCompiler.freeze!(initialization_world)
+end
+GPUCompiler.compiler_world(::CompilerJob{MyTarget,MyParams}) = initialization_world
+```
+
+The function is called in the world of the caller, every time the compiler is entered.
+"""
+compiler_world(@nospecialize(job::CompilerJob)) = nothing
+
+"""
+    invoke_compiler(f, job::CompilerJob, args...; kwargs...)
+
+Call `f(job, args...; kwargs...)` in the world that [`compiler_world`](@ref) returns for
+`job`, or in the caller's world if it returns `nothing`. As with [`invoke_frozen`](@ref),
+`f` is always called dynamically, so the caller doesn't depend on the compiler through
+inference.
+
+Back-ends use this to run the parts of their compiler that GPUCompiler doesn't run itself,
+like the compilation on a kernel launch or the compiler stages of their own reflection
+functions. The restrictions of [`invoke_frozen`](@ref) apply to `f` and its result.
+
+```julia
+function compile_kernel(@nospecialize(job::CompilerJob))
+    GPUCompiler.invoke_compiler(job) do job
+        GPUCompiler.compile(:asm, job) do asm, meta
+            (; asm, entry=LLVM.name(meta.entry))
+        end
+    end::@NamedTuple{asm::String, entry::String}
+end
+```
+"""
+function invoke_compiler(f, @nospecialize(job::CompilerJob), args...; kwargs...)
+    # without the barrier, inference of this call makes callers depend on the methods of
+    # `compiler_world`, which other back-ends add to
+    world = Base.inferencebarrier(compiler_world)(job)::Union{Nothing,FrozenWorld}
+    if world === nothing
+        Base.invoke_in_world(tls_world_age(), f, job, args...; kwargs...)
+    else
+        invoke_frozen(f, world::FrozenWorld, job, args...; kwargs...)
+    end
+end
+
+@public FrozenWorld, freeze!, unfreeze_compiler!, invoke_frozen, compiler_world,
+        invoke_compiler
+
+
 ## default definitions that can be overridden to influence GPUCompiler's behavior
 
 # Has the runtime available and does not require special handling

@@ -89,7 +89,9 @@ care of both.
 function compile(target::Symbol, @nospecialize(job::CompilerJob))
     run_compile_hook(job)
     return report_failure(job) do
-        compile_unhooked(target, job)
+        invoke_compiler(job) do job
+            compile_unhooked(target, job)
+        end
     end
 end
 

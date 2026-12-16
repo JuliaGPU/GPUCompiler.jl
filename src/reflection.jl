@@ -196,23 +196,45 @@ function code_lowered(@nospecialize(job::CompilerJob); kwargs...)
     code_lowered_by_mi(job.source; job.world, kwargs...)
 end
 
+# The compiler runs in the job's `compiler_world`, and only the results are printed in the
+# caller's world (where the `IO` and the methods to print to it are defined). Interactive
+# reflection runs Cthulhu in the latest world, with the interpreter the job compiles with.
+
 function code_typed(@nospecialize(job::CompilerJob); interactive::Bool=false, kwargs...)
-    interp = get_interpreter(job)
     if interactive
+        interp = invoke_compiler(get_interpreter, job)
         descend(job.source; warntype=false, interp, kwargs...)
     else
-        code_typed_by_mi(job.source; interp, kwargs...)
+        invoke_compiler(code_typed_unprinted, job; kwargs...)::Vector{Any}
     end
 end
 
-function code_warntype(io::IO, @nospecialize(job::CompilerJob); interactive::Bool=false, kwargs...)
-    interp = get_interpreter(job)
+code_typed_unprinted(@nospecialize(job::CompilerJob); kwargs...) =
+    code_typed_by_mi(job.source; interp=get_interpreter(job), kwargs...)
+
+function code_warntype(io::IO, @nospecialize(job::CompilerJob); interactive::Bool=false,
+                       kwargs...)
     if interactive
         @assert io == stdout
+        interp = invoke_compiler(get_interpreter, job)
         descend(job.source; warntype=true, interp, kwargs...)
     else
-        code_warntype_by_mi(io, job.source; interp, kwargs...)
+        code_warntype_by_job(io, job; kwargs...)
     end
+end
+
+function code_warntype_by_job(io::IO, @nospecialize(job::CompilerJob);
+                              debuginfo::Symbol=:default, optimize::Bool=false, kwargs...)
+    code = invoke_compiler(code_typed_unprinted, job; optimize, kwargs...)::Vector{Any}
+    for (src, rettype) in code
+        if src isa Core.CodeInfo
+            code_warntype(io, src, rettype; debuginfo)
+        else
+            println(io, src)
+            println(io, "  failed to infer")
+        end
+    end
+    nothing
 end
 code_warntype(@nospecialize(job::CompilerJob); kwargs...) = code_warntype(stdout, job; kwargs...)
 
@@ -249,9 +271,16 @@ See also: [`@device_code_llvm`](@ref), `InteractiveUtils.code_llvm`
 """
 function code_llvm(io::IO, @nospecialize(job::CompilerJob); optimize::Bool=job.config.optimize, raw::Bool=false,
                    debuginfo::Symbol=:default, dump_module::Bool=false, kwargs...)
+    str = invoke_compiler(code_llvm_string, job; optimize, raw, debuginfo,
+                          dump_module)::String
+    highlight(io, str, "llvm")
+end
+
+function code_llvm_string(@nospecialize(job::CompilerJob); optimize::Bool, raw::Bool,
+                          debuginfo::Symbol, dump_module::Bool)
     # NOTE: jl_dump_function_ir supports stripping metadata, so don't do it in the driver
     config = CompilerConfig(job.config; validate=false, strip=false, optimize)
-    str = JuliaContext() do ctx
+    JuliaContext() do ctx
         ir, meta = compile(:llvm, CompilerJob(job; config))
         ts_mod = ThreadSafeModule(ir)
         entry_fn = meta.entry
@@ -263,7 +292,6 @@ function code_llvm(io::IO, @nospecialize(job::CompilerJob); optimize::Bool=job.c
                     value, !raw, dump_module, debuginfo)
         end
     end
-    highlight(io, str, "llvm")
 end
 code_llvm(@nospecialize(job::CompilerJob); kwargs...) = code_llvm(stdout, job; kwargs...)
 code_llvm(io::IO, @nospecialize(job); kwargs...) = throw(unsupported_reflection(:code_llvm, job))
@@ -283,13 +311,17 @@ See also: [`@device_code_native`](@ref), `InteractiveUtils.code_llvm`
 """
 function code_native(io::IO, @nospecialize(job::CompilerJob);
                      raw::Bool=false, dump_module::Bool=false)
+    asm = invoke_compiler(code_native_string, job; raw, dump_module)::String
+    highlight(io, asm, source_code(job.config.target))
+end
+
+function code_native_string(@nospecialize(job::CompilerJob); raw::Bool, dump_module::Bool)
     config = CompilerConfig(job.config; strip=!raw, only_entry=!dump_module, validate=false)
-    asm = JuliaContext() do ctx
+    JuliaContext() do ctx
         local asm, meta = compile(:asm, CompilerJob(job; config))
         dispose(meta.ir)
-        asm
+        String(asm)
     end
-    highlight(io, asm, source_code(job.config.target))
 end
 code_native(@nospecialize(job::CompilerJob); kwargs...) =
     code_native(stdout, job; kwargs...)
