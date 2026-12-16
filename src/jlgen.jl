@@ -512,14 +512,10 @@ end
 # with all code compiled with the table, making compilation quadratic. There, adding an
 # overlay does not invalidate code that called the method it overrides.
 #
-# All such dependencies are recorded by `record_overlay_lookup!`. They are a stopgap, as
-# Julia's developers haven't settled how code that is inferred with overlay tables should
-# depend on them. Either Julia records and validates the lookups in overlay tables itself
-# (JuliaLang/julia#64726, #64727), in which case the edges below are the ones it would
-# record, and this code can go. Or interpreters like ours are to stay away from Julia's
-# backedges, and verify the forward edges of their own code (the position taken in
-# JuliaLang/julia#63959), in which case that function is the place to record what we would
-# verify.
+# These dependencies are recorded by `record_overlay_lookup!` and
+# `add_overlay_dependencies!`. This is a stopgap. Either Julia tracks overlay lookups itself
+# (JuliaLang/julia#64726, #64727), or we need to verify our own forward edges instead of
+# relying on Julia's backedges (JuliaLang/julia#63959).
 
 # the overlay tables a method table view consults before Base's, from most to least
 # specific, or `nothing` for views that may do something else
@@ -551,8 +547,11 @@ function record_overlay_lookup!(edges::Vector{Any}, @nospecialize(sig), tables::
     return
 end
 
+# record all overlay lookups in one pass over `edges`
 function add_overlay_dependencies!(edges::Vector{Any}, tables::Tuple)
     sigs = Any[]
+    # identity suffices here as Julia deduplicates backedges by `==`
+    recorded = Base.IdSet{Any}()
     i = 1
     while i <= length(edges)
         item = edges[i]
@@ -566,14 +565,20 @@ function add_overlay_dependencies!(edges::Vector{Any}, tables::Tuple)
             push!(sigs, item.specTypes)
             i += 1
         elseif item isa Type        # an `invoke` signature, or a missing-method edge
-            edges[i+1] === Core.methodtable || push!(sigs, item)
+            if edges[i+1] === Core.methodtable
+                push!(recorded, item)
+            else
+                push!(sigs, item)
+            end
             i += 2
         else                        # bindings, methods
             i += 1
         end
     end
     for sig in sigs
-        record_overlay_lookup!(edges, sig, tables)
+        sig in recorded && continue
+        push!(recorded, sig)
+        push!(edges, sig, Core.methodtable)
     end
     return
 end
