@@ -18,6 +18,18 @@ module WorldBackend
     # validation of `compile` rejects
     GPUCompiler.can_safepoint(@nospecialize(job::AnyJob)) = false
 
+    import ..GPUCompiler: deferred_codegen
+    child(p) = (unsafe_store!(p, 1); return)
+    function parent(p)
+        unsafe_store!(Ptr{Ptr{Cvoid}}(p), deferred_codegen(Val(typeof(child)), Val(Tuple{Ptr{Int}})))
+        return
+    end
+
+    # a request for a job that a back-end registered
+    const registered_id = typemin(Int) + 4242
+    registered(p) = (unsafe_store!(p, ccall("extern deferred_codegen", llvmcall, Ptr{Cvoid},
+                                            (Int,), registered_id)); return)
+
     echo(job, x; y) = (job, x, y)
 
     # a compiler stage calling a method of the compiler, which is extended later
@@ -85,6 +97,24 @@ function GPUCompiler.finish_ir!(@nospecialize(job::WorldBackend.AnyJob), mod::LL
     @invoke GPUCompiler.finish_ir!(job::CompilerJob, mod::LLVM.Module, entry::LLVM.Function)
 end
 
+# a back-end loaded later, with a compiler world of its own, which compiles deferred jobs
+module LateBackend
+    using GPUCompiler, LLVM
+    struct Params <: AbstractCompilerParams end
+    const Job = CompilerJob{NativeCompilerTarget,Params}
+    const world = GPUCompiler.FrozenWorld()
+    GPUCompiler.compiler_world(@nospecialize(job::Job)) = world
+    const prepared = Ref(0)
+    const finished = Ref(0)
+    GPUCompiler.prepare_job!(@nospecialize(job::Job)) = (prepared[] += 1; return)
+    function GPUCompiler.finish_ir!(@nospecialize(job::Job), mod::LLVM.Module,
+                                    entry::LLVM.Function)
+        finished[] += 1
+        @invoke GPUCompiler.finish_ir!(job::CompilerJob, mod::LLVM.Module, entry::LLVM.Function)
+    end
+end
+GPUCompiler.freeze!(LateBackend.world)
+
 # an IO type defined after the compiler world
 struct LateIO <: IO
     buf::IOBuffer
@@ -92,12 +122,13 @@ end
 Base.unsafe_write(io::LateIO, p::Ptr{UInt8}, n::UInt) = unsafe_write(io.buf, p, n)
 Base.write(io::LateIO, x::UInt8) = write(io.buf, x)
 
-# the number of calls to late methods while calling `f`
-function count_late(f)
+# the number of calls to late methods while calling `f`. deferred jobs are nested in the
+# latest world, which constructs their config there, so that can be left out.
+function count_late(f; config::Bool=true)
     late_calls[] = 0
     late_config_calls[] = 0
     f()
-    late_calls[] + late_config_calls[]
+    late_calls[] + (config ? late_config_calls[] : 0)
 end
 
 const entry_points = [
@@ -136,6 +167,37 @@ const entry_points = [
         job = WorldBackend.create_job(WorldBackend.FrozenParams, g, Tuple{Int})
         @test occursin("mul i$(Sys.WORD_SIZE)", sprint(io -> GPUCompiler.code_llvm(io, job)))
         @test only(GPUCompiler.code_typed(job)).second == Int
+    end
+
+    @testset "deferred jobs" begin
+        # a child of the same back-end
+        for (Params, frozen) in ((WorldBackend.FrozenParams, true),
+                                 (WorldBackend.AmbientParams, false))
+            job = WorldBackend.create_job(Params, WorldBackend.parent, Tuple{Ptr{Int}};
+                                          kernel=true)
+            ir = ""
+            calls = count_late(; config=false) do
+                ir = sprint(io -> GPUCompiler.code_llvm(io, job; dump_module=true, debuginfo=:none))
+            end
+            @test !occursin("deferred_codegen", ir)
+            @test (calls == 0) == frozen
+        end
+
+        # a child kernel of a back-end that was loaded later: its compiler is looked up in
+        # the latest world, and runs in its own world
+        child = WorldBackend.create_job(LateBackend.Params, WorldBackend.child, Tuple{Ptr{Int}};
+                                        kernel=true)
+        GPUCompiler.deferred_codegen_jobs[WorldBackend.registered_id] = child
+        try
+            job = WorldBackend.create_job(WorldBackend.FrozenParams, WorldBackend.registered,
+                                          Tuple{Ptr{Ptr{Cvoid}}})
+            ir = sprint(io -> GPUCompiler.code_llvm(io, job; dump_module=true, debuginfo=:none))
+            @test !occursin("deferred_codegen", ir)
+            @test LateBackend.prepared[] > 0
+            @test LateBackend.finished[] > 0
+        finally
+            delete!(GPUCompiler.deferred_codegen_jobs, WorldBackend.registered_id)
+        end
     end
 
     @testset "invoke_compiler" begin
