@@ -20,18 +20,19 @@ function precompile_test_harness(@nospecialize(f), separate::Bool)
     nothing
 end
 
-function check_presence(mi, token)
-    found = false
+# the CodeInstances cached in a method instance, for any owner
+function code_instances(mi)
+    cis = Core.CodeInstance[]
     ci = isdefined(mi, :cache) ? mi.cache : nothing
     while ci !== nothing
-        if ci.owner === token && ci.max_world == typemax(UInt)
-            found = true
-            break
-        end
+        push!(cis, ci)
         ci = isdefined(ci, :next) ? ci.next : nothing
     end
-    return found
+    return cis
 end
+
+check_presence(mi, token) =
+    any(ci -> ci.owner === token && ci.max_world == typemax(UInt), code_instances(mi))
 
 function create_standalone(load_path, name::String, file)
     code = :(

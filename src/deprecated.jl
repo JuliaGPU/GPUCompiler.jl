@@ -41,9 +41,9 @@ function Base.show(io::IO, ::MIME"text/plain", cc::CodeCache)
             show(io, mi)
             for ci in cis
                 println(io)
-                worldstr = if ci.min_world == typemax(UInt)
+                worldstr = if ci.min_world > ci.max_world
                     "empty world range"
-                elseif ci.max_world == typemax(UInt)
+                elseif ci.max_world >= MAX_WORLD
                     "worlds $(Int(ci.min_world))+"
                 else
                     "worlds $(Int(ci.min_world)) to $(Int(ci.max_world))"
@@ -73,7 +73,23 @@ struct CodeCacheCallback
     cache::CodeCache
 end
 
+# Julia 1.10 has a single cache of CodeInstances for each method instance, and loading a
+# package image inserts the CodeInstances it contains there. That includes device code a
+# package compiled while precompiling: the image saves the CodeInstances that inference
+# recorded in `Core.Compiler.newly_inferred`, and those reachable from its objects, such as
+# the invalidation callbacks of its method instances or a `CodeCache` in a global. The host
+# would then use code inferred with a back-end's method overlays
+# (JuliaGPU/KernelAbstractions.jl#1008).
+#
+# Images only save CodeInstances as valid if they are valid in every future world
+# (`max_world` is `typemax(UInt)`), and loading inserts no others. So make device code
+# valid up to a finite world instead, beyond any this session will reach. Also mark it as
+# not relocatable, so that images don't contain its IR.
+const MAX_WORLD = typemax(UInt) - 1
+
 function CC.setindex!(cache::CodeCache, ci::CodeInstance, mi::MethodInstance)
+    ci.max_world = min(ci.max_world, MAX_WORLD)
+    ci.relocatability = 0x0
     add_codecache_callback!(cache, mi)
     cis = get!(cache.dict, mi, CodeInstance[])
     push!(cis, ci)
@@ -89,7 +105,7 @@ function (callback::CodeCacheCallback)(replaced::MethodInstance, max_world::UInt
     cis = get(callback.cache.dict, replaced, nothing)
     cis === nothing && return
     for ci in cis
-        if ci.max_world == ~0 % Csize_t
+        if ci.max_world > max_world
             @assert ci.min_world - 1 <= max_world "attempting to set illogical constraints"
 @static if VERSION >= v"1.11.0-DEV.1390"
             @atomic ci.max_world = max_world
@@ -118,7 +134,7 @@ function (callback::CodeCacheCallback)(replaced::MethodInstance, max_world::UInt
     cis = get(callback.cache.dict, replaced, nothing)
     if cis !== nothing
         for ci in cis
-            if ci.max_world == ~0 % Csize_t
+            if ci.max_world > max_world
                 @assert ci.min_world - 1 <= max_world "attempting to set illogical constraints"
                 ci.max_world = max_world
             end
@@ -157,8 +173,10 @@ function CC.haskey(wvc::WorldView{CodeCache}, mi::MethodInstance)
 end
 
 function CC.get(wvc::WorldView{CodeCache}, mi::MethodInstance, default)
+    # inference asks for code valid in every future world, which device code isn't
+    max_world = min(wvc.worlds.max_world, MAX_WORLD)
     for ci in get!(wvc.cache.dict, mi, CodeInstance[])
-        if ci.min_world <= wvc.worlds.min_world && wvc.worlds.max_world <= ci.max_world
+        if ci.min_world <= wvc.worlds.min_world && max_world <= ci.max_world
             return ci
         end
     end
