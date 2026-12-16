@@ -18,6 +18,9 @@ module WorldBackend
     # validation of `compile` rejects
     GPUCompiler.can_safepoint(@nospecialize(job::AnyJob)) = false
 
+    module Runtime end
+    GPUCompiler.runtime_module(@nospecialize(job::AnyJob)) = Runtime
+
     import ..GPUCompiler: deferred_codegen
     child(p) = (unsafe_store!(p, 1); return)
     function parent(p)
@@ -40,8 +43,8 @@ module WorldBackend
     launch_any(@nospecialize(job::CompilerJob)) = GPUCompiler.invoke_compiler(stage, job)::Int
     launch_ref(r::Ref{CompilerJob}) = GPUCompiler.invoke_compiler(stage, r[])::Int
 
-    function create_job(Params, f, tt; kwargs...)
-        config = CompilerConfig(NativeCompilerTarget(; jlruntime=true), Params();
+    function create_job(Params, f, tt; jlruntime=true, kwargs...)
+        config = CompilerConfig(NativeCompilerTarget(; jlruntime), Params();
                                 kernel=false, kwargs...)
         CompilerJob(methodinstance(typeof(f), tt), config)
     end
@@ -114,6 +117,16 @@ module LateBackend
     end
 end
 GPUCompiler.freeze!(LateBackend.world)
+
+# types defined after the compiler world, whose printing needs late methods too
+@enum Flavor Vanilla Chocolate
+struct Cone{F}
+    scoops::Vector{Float32}
+end
+cone_kernel(c) = nothing
+flavor_kernel() = Val(Chocolate)
+flavor_global = identity
+flavor_call() = (flavor_global(Val(Vanilla)); return)
 
 # an IO type defined after the compiler world
 struct LateIO <: IO
@@ -198,6 +211,40 @@ const entry_points = [
         finally
             delete!(GPUCompiler.deferred_codegen_jobs, WorldBackend.registered_id)
         end
+    end
+
+    # errors about user code are formatted in the latest world
+    @testset "error messages" begin
+        job = WorldBackend.create_job(WorldBackend.FrozenParams, cone_kernel,
+                                      Tuple{Cone{Vanilla}}; kernel=true)
+        err = try
+            JuliaContext(ctx -> GPUCompiler.compile(:llvm, job))
+        catch err
+            err
+        end
+        @test err isa GPUCompiler.KernelError
+        @test occursin(r"Cone{.*Vanilla}", err.help)
+
+        job = WorldBackend.create_job(WorldBackend.FrozenParams, flavor_kernel, Tuple{};
+                                      kernel=true)
+        err = try
+            JuliaContext(ctx -> GPUCompiler.compile(:llvm, job))
+        catch err
+            err
+        end
+        @test err isa GPUCompiler.KernelError
+        @test occursin(r"Val{.*Chocolate}", err.message)
+
+        # the explanation of an IR error refers to the user's code
+        job = WorldBackend.create_job(WorldBackend.FrozenParams, flavor_call, Tuple{};
+                                      kernel=true, jlruntime=false)
+        err = try
+            JuliaContext(ctx -> GPUCompiler.compile(:llvm, job))
+        catch err
+            err
+        end
+        @test err isa GPUCompiler.InvalidIRError
+        @test any(e -> contains(first(e), r"Val{.*Vanilla}"), values(err.explanations))
     end
 
     @testset "invoke_compiler" begin

@@ -759,7 +759,7 @@ abstract interpreter.
 """
 function Base.precompile(@nospecialize(job::CompilerJob))
     if job.source.def.primary_world > job.world
-        error("Cannot compile $(job.source) for world $(job.world); method is only valid from world $(job.source.def.primary_world) onwards")
+        error("Cannot compile $(latest_string(job.source)) for world $(job.world); method is only valid from world $(job.source.def.primary_world) onwards")
     end
     invoke_compiler(job) do job
         drive_inference!(get_interpreter(job), job.source)
@@ -982,7 +982,7 @@ end
 
 function compile_method_instance(@nospecialize(job::CompilerJob))
     if job.source.def.primary_world > job.world
-        error("Cannot compile $(job.source) for world $(job.world); method is only valid from world $(job.source.def.primary_world) onwards")
+        error("Cannot compile $(latest_string(job.source)) for world $(job.world); method is only valid from world $(job.source.def.primary_world) onwards")
     end
 
     # drive inference

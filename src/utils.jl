@@ -8,6 +8,11 @@ else
 end
 
 
+# format a value for an error message in the latest world: the compiler may run in an older
+# world (see `compiler_world`) than the methods that print values of user types
+latest_string(@nospecialize(x)) = Base.invokelatest(sprint, print, x)::String
+
+
 ## `public` keyword compat
 
 """
