@@ -255,11 +255,12 @@ function deferred_spec(id::Int)
     return spec
 end
 
-# the job that compiles a request as part of `job`
+# the job that compiles a request as part of `job`. it keeps every definition: only the
+# requesting compilation strips to its entry point, once it is done with the linked module.
 function nest_deferred_job(@nospecialize(dyn_job::CompilerJob), @nospecialize(job::CompilerJob))
     target = nest_target(dyn_job.config.target, job.config.target)
     params = nest_params(dyn_job.config.params, job.config.params)
-    config = CompilerConfig(dyn_job.config; toplevel=false, target, params)
+    config = CompilerConfig(dyn_job.config; toplevel=false, only_entry=false, target, params)
     return CompilerJob(dyn_job; config)
 end
 
@@ -307,8 +308,7 @@ Emit code at the position of `builder` that evaluates to the address of the func
 `job` compiles to. This is the counterpart of [`deferred_codegen`](@ref) for code
 generation, e.g. to call a function from [`finish_module!`](@ref) that is only known to be
 needed then. The compilation resolves requests after `finish_module!`, so they can't be made
-later (e.g. from `finish_ir!`), and it doesn't resolve them when compiling only the entry
-point (`only_entry=true`).
+later (e.g. from `finish_ir!`).
 
 `job` is compiled like the functions that [`deferred_codegen`](@ref) requests: as part of
 the requesting compilation, in the requesting job's world and with its target and parameters
@@ -441,8 +441,7 @@ end
     entry = finish_module!(job, ir, entry)
 
     # deferred code generation
-    has_deferred_jobs = job.config.toplevel && !job.config.only_entry &&
-                        haskey(ir.functions, "deferred_codegen")
+    has_deferred_jobs = job.config.toplevel && haskey(ir.functions, "deferred_codegen")
     jobs = Dict{CompilerJob, String}(job => entry_fn)
     nested_jobs = Dict{CompilerJob, String}()
     if has_deferred_jobs

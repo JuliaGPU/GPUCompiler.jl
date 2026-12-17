@@ -4312,6 +4312,73 @@ end
     end
 end
 
+@testset "deferred codegen when compiling only the entry point" begin
+    mod = @eval module $(gensym())
+        using ..GPUCompiler, ..LLVM
+        import ..TestRuntime
+
+        struct Params <: AbstractCompilerParams end
+        GPUCompiler.runtime_module(::CompilerJob{<:Any,Params}) = TestRuntime
+        struct State
+            data::Int
+        end
+        GPUCompiler.kernel_state_type(::CompilerJob{<:Any,Params}) = State
+        @inline @generated kernel_state() = GPUCompiler.kernel_state_value(State)
+
+        # a helper the back-end requests for each kernel, which uses the kernel state in a
+        # function it calls
+        @noinline reads_state(p) = (unsafe_store!(p, kernel_state().data); return)
+        helper(p) = (reads_state(p); return)
+
+        const BackendJob = CompilerJob{NativeCompilerTarget,Params}
+        function GPUCompiler.finish_module!(@nospecialize(job::BackendJob),
+                                            mod::LLVM.Module, entry::LLVM.Function)
+            entry = invoke(GPUCompiler.finish_module!,
+                           Tuple{CompilerJob{NativeCompilerTarget}, LLVM.Module, LLVM.Function},
+                           job, mod, entry)
+            job.config.kernel || return entry
+            src = methodinstance(typeof(helper), Tuple{Ptr{Int}}, job.world)
+            helper_job = CompilerJob(src, CompilerConfig(job.config; kernel=false, name=nothing),
+                                     job.world)
+            @dispose builder=LLVM.IRBuilder() begin
+                LLVM.position!(builder, LLVM.before(first(first(entry.blocks).instructions)))
+                sp = LLVM.subprogram(entry)
+                sp === nothing || LLVM.debug_location!(builder, LLVM.DILocation(0, 0, sp))
+                arg = LLVM.parameters(entry)[1]
+                ft = LLVM.FunctionType(LLVM.VoidType(), [LLVM.value_type(arg)])
+                ptr = GPUCompiler.deferred_codegen!(builder, helper_job)
+                ptr = LLVM.pointercast!(builder, ptr, LLVM.PointerType(ft))
+                LLVM.call!(builder, ft, ptr, [arg])
+            end
+            return entry
+        end
+
+        kernel(p) = return
+
+        function ir(f, tt; kwargs...)
+            source = methodinstance(typeof(f), tt)
+            config = CompilerConfig(NativeCompilerTarget(), Params(); kernel=true,
+                                    libraries=false, validate=false, kwargs...)
+            JuliaContext() do ctx
+                ir, meta = GPUCompiler.compile(:llvm, CompilerJob(source, config))
+                string(ir)
+            end
+        end
+    end
+
+    # the entry calls the helper directly, passing the kernel state that the helper's
+    # callee needs, as it does when compiling the whole module
+    for only_entry in (false, true)
+        @test @filecheck begin
+            @check_label "define void @_Z6kernelP5Int64([1 x i64] %state"
+            @check_not "deferred_codegen"
+            @check "call fastcc void @{{(julia|j)_helper_[0-9]+}}([1 x i64] %state"
+            @check "ret void"
+            mod.ir(mod.kernel, Tuple{Ptr{Int}}; only_entry)
+        end
+    end
+end
+
 @testset "concurrent deferred codegen" begin
     # requests used to be registered while inferring the caller, which happens concurrently
     script = """
