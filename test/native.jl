@@ -1687,6 +1687,26 @@ end
     end
 end
 
+@testset "custom passes report the IR they change" begin
+    # LLVM keeps every analysis when a pass reports no change (#1183)
+    mod = @eval module $(gensym())
+        kernel(p) = (unsafe_store!(p, fma(unsafe_load(p), 2f0, 1f0)); nothing)
+    end
+    function unoptimized(f)
+        job, _ = Native.create_job(f, (Ptr{Float32},); kernel=true, jlruntime=false,
+                                   optimize=false, validate=false)
+        job, GPUCompiler.compile(:llvm, job)...
+    end
+
+    JuliaContext() do ctx
+        job, ir, meta = unoptimized(mod.kernel)
+        @test haskey(ir.functions, "julia.cpu.have_fma.f32")
+        @test GPUCompiler.CPUFeatures(job)(ir)
+        @test !haskey(ir.functions, "julia.cpu.have_fma.f32")
+        @test !GPUCompiler.CPUFeatures(job)(ir)
+    end
+end
+
 @testset "tracked pointers" begin
     mod = @eval module $(gensym())
         function kernel(a)

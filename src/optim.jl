@@ -596,6 +596,7 @@ function (self::CPUFeatures)(mod::LLVM.Module)
         end
         @assert isempty(f.uses)
         erase!(f)
+        changed = true
     end
 
     return changed
