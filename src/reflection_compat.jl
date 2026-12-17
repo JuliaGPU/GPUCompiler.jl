@@ -57,19 +57,6 @@ function code_typed_by_mi(mi::MethodInstance; interp::CC.AbstractInterpreter,
     return Any[code => rt]
 end
 
-function code_warntype_by_mi(io::IO, mi::MethodInstance;
-                             debuginfo::Symbol=:default, optimize::Bool=false, kwargs...)
-    for (src, rettype) in code_typed_by_mi(mi; optimize, kwargs...)
-        if src isa Core.CodeInfo
-            code_warntype(io, src, rettype; debuginfo)
-        else
-            println(io, src)
-            println(io, "  failed to infer")
-        end
-    end
-    nothing
-end
-
 """
     code_warntype(io::IO, src::Core.CodeInfo, rettype; debuginfo=:default)
 

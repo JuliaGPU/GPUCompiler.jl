@@ -89,7 +89,9 @@ care of both.
 function compile(target::Symbol, @nospecialize(job::CompilerJob))
     run_compile_hook(job)
     return report_failure(job) do
-        compile_unhooked(target, job)
+        invoke_compiler(job) do job
+            compile_unhooked(target, job)
+        end
     end
 end
 
@@ -254,6 +256,16 @@ function deferred_spec(id::Int)
     spec === nothing && error("No deferred codegen request has id $id")
     return spec
 end
+
+# Deferred jobs may be compiled by a sibling compiler (e.g. Enzyme) that was loaded after the
+# world the enclosing compiler runs in, so they are looked up in the latest world, and then
+# compiled in the `compiler_world` of the nested job. That world is returned too, for
+# processing deferred kernels with `finish_ir!` in it later.
+compile_deferred(@nospecialize(nested_job::CompilerJob)) =
+    invoke_compiler(nested_job) do nested_job
+        ir, meta = compile_unhooked(:llvm, nested_job)
+        ir, meta, tls_world_age()
+    end
 
 # the job that compiles a request as part of `job`. it keeps every definition: only the
 # requesting compilation strips to its entry point, once it is done with the linked module.
@@ -444,6 +456,7 @@ end
     has_deferred_jobs = job.config.toplevel && haskey(ir.functions, "deferred_codegen")
     jobs = Dict{CompilerJob, String}(job => entry_fn)
     nested_jobs = Dict{CompilerJob, String}()
+    kernel_worlds = Dict{CompilerJob, UInt}()
     if has_deferred_jobs
         dyn_marker = ir.functions["deferred_codegen"]
 
@@ -490,7 +503,7 @@ end
                     end
                 end
                 if dyn_entry_fn === nothing
-                    dyn_ir, dyn_meta = @invokelatest compile_unhooked(:llvm, nested_job)
+                    dyn_ir, dyn_meta, dyn_world = @invokelatest compile_deferred(nested_job)
                     dyn_entry_fn = dyn_meta.entry.name
                     # the sibling compiler's result isn't inferred
                     dyn_compiled = dyn_meta.compiled
@@ -503,7 +516,11 @@ end
                     link_relocatable!(ir, relocations, dyn_ir,
                                       dyn_meta.relocations)
                     jobs[dyn_job] = dyn_entry_fn
-                    dyn_job.config.kernel || (nested_jobs[nested_job] = dyn_entry_fn)
+                    if dyn_job.config.kernel
+                        kernel_worlds[dyn_job] = dyn_world
+                    else
+                        nested_jobs[nested_job] = dyn_entry_fn
+                    end
                     changed = true
                 end
                 dyn_entry = ir.functions[dyn_entry_fn]
@@ -678,7 +695,8 @@ end
             entry = finish_ir!(job, ir, entry)
             for (job′, fn′) in entrypoints
                 job′ === job && continue
-                finish_ir!(job′, ir, ir.functions[fn′])
+                Base.invoke_in_world(kernel_worlds[job′], finish_ir!, job′, ir,
+                                     ir.functions[fn′])
             end
 
             # back-ends that inline throwing code into kernels did this during `finish_ir!`

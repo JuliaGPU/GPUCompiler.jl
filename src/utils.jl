@@ -8,6 +8,11 @@ else
 end
 
 
+# format a value for an error message in the latest world: the compiler may run in an older
+# world (see `compiler_world`) than the methods that print values of user types
+latest_string(@nospecialize(x)) = Base.invokelatest(sprint, print, x)::String
+
+
 ## `public` keyword compat
 
 """
@@ -55,7 +60,8 @@ function Base.getproperty(lazy_mod::LazyModule, sym::Symbol)
     if mod === nothing
         error("This functionality requires the $(pkg.name) package, which should be installed and loaded first.")
     end
-    getfield(mod, sym)
+    # the package may have been loaded after the world the compiler runs in
+    Base.invokelatest(getglobal, mod, sym)
 end
 
 

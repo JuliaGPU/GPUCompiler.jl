@@ -15,11 +15,11 @@ end
 
 function check_method(@nospecialize(job::CompilerJob))
     ft = job.source.specTypes.parameters[1]
-    ft <: Core.Builtin && error("$(unsafe_function_from_type(ft)) is not a generic function")
+    ft <: Core.Builtin && error("$(latest_string(unsafe_function_from_type(ft))) is not a generic function")
 
     for sparam in job.source.sparam_vals
         if sparam isa (__has_internal_julia_change(v"1.14-alpha", :svectvar) ? Core.SimpleVector : TypeVar)
-            throw(KernelError(job, "method captures typevar '$sparam' (you probably use an unbound type variable)"))
+            throw(KernelError(job, "method captures typevar '$(latest_string(sparam))' (you probably use an unbound type variable)"))
         end
     end
 
@@ -28,7 +28,7 @@ function check_method(@nospecialize(job::CompilerJob))
         rt = typeinf_type(job.source; interp=get_interpreter(job))
 
         if rt != Nothing && rt != Union{}
-            throw(KernelError(job, "kernel returns a value of type `$rt`",
+            throw(KernelError(job, "kernel returns a value of type `$(latest_string(rt))`",
                 """Make sure your kernel function ends in `return`, `return nothing` or `nothing`."""))
         end
     end
@@ -54,7 +54,7 @@ function explain_nonisbits(@nospecialize(dt), depth=1; maxdepth=10)
     msg = ""
     for (ft, fn) in zip(fieldtypes(dt), fieldnames(dt))
         if !isbitstype(ft)
-            msg *= "  "^depth * ".$fn is of type $ft which is not isbits.\n"
+            msg *= "  "^depth * ".$fn is of type $(latest_string(ft)) which is not isbits.\n"
             msg *= explain_nonisbits(ft, depth+1)
         end
     end
@@ -66,7 +66,7 @@ function check_invocation(@nospecialize(job::CompilerJob))
     ft = sig.parameters[1]
     tt = Tuple{sig.parameters[2:end]...}
 
-    Base.isdispatchtuple(tt) || error("$tt is not a dispatch tuple")
+    Base.isdispatchtuple(tt) || error("$(latest_string(tt)) is not a dispatch tuple")
 
     # make sure any non-isbits arguments are unused
     real_arg_i = 0
@@ -88,9 +88,9 @@ function check_invocation(@nospecialize(job::CompilerJob))
         # passed as a boxed host pointer.
         if Base.isType(dt)
             throw(KernelError(job, "passing a non-singleton type argument",
-                """Argument $arg_i to your kernel function is the type $(dt.parameters[1]), which
+                """Argument $arg_i to your kernel function is the type $(latest_string(dt.parameters[1])), which
                    cannot be passed to a GPU kernel on this version of Julia.
-                   Pass `Val($(dt.parameters[1]))` instead, or a value of that type."""))
+                   Pass `Val($(latest_string(dt.parameters[1])))` instead, or a value of that type."""))
         end
 
         # If an object doesn't have fields, it can only be used by identity, so we can allow
@@ -101,7 +101,7 @@ function check_invocation(@nospecialize(job::CompilerJob))
 
         if !isbitstype(dt)
             throw(KernelError(job, "passing non-bitstype argument",
-                """Argument $arg_i to your kernel function is of type $dt, which is not a bitstype:
+                """Argument $arg_i to your kernel function is of type $(latest_string(dt)), which is not a bitstype:
                    $(explain_nonisbits(dt))
 
                    Only bitstypes, which are "plain data" types that are immutable
@@ -937,17 +937,18 @@ function describe_call(src::CodeInfo, mi::MethodInstance, pc::Int, @nospecialize
         f === nothing && strict && return nothing
         f === nothing || something(f) === callee || return nothing
     end
-    args = join(("::$(value_type(src, mi, arg, world))" for arg in call[2:end]), ", ")
+    args = join(("::$(latest_string(value_type(src, mi, arg, world)))" for arg in call[2:end]),
+                ", ")
     if f !== nothing
         something(f) isa Core.Builtin && return nothing
-        return "$(something(f))($args)"
+        return "$(latest_string(something(f)))($args)"
     end
     # a non-constant callee, e.g., one read from a global
     callee = call[1]
     T = value_type(src, mi, callee, world)
     gr = callee isa Core.SSAValue ? global_read(src.code[callee.id]) : global_read(callee)
     name = gr === nothing ? "the callee" : string(gr)
-    return "$name($args), with $name::$T"
+    return "$name($args), with $name::$(latest_string(T))"
 end
 
 # helper function to check for illegal values in an LLVM module
