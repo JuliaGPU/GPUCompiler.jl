@@ -4127,6 +4127,9 @@ end
         const legacy_id = typemin(Int) + 42
         legacy(p) = (unsafe_store!(p, ccall("extern deferred_codegen", llvmcall, Ptr{Cvoid},
                                             (Int,), legacy_id)); return)
+        # a child whose code changes after a job for it was registered
+        value() = 5
+        changing(p) = (unsafe_store!(p, value()); return)
 
         # a request in code that a sibling compiler compiles
         sibling(p) = (unsafe_store!(p, req(a)); return)
@@ -4185,6 +4188,24 @@ end
         ir = llvm(mod.legacy)
         @test !occursin("deferred_codegen", ir)
         @test child(ir, 2) !== nothing
+    finally
+        delete!(GPUCompiler.deferred_codegen_jobs, mod.legacy_id)
+    end
+
+    # a registered job is compiled in the world of the compilation it is linked into, whether
+    # that is newer or older than the world the job was created in
+    old_child, _ = Native.create_job(mod.changing, (Ptr{Int},))
+    old_parent, _ = Native.create_job(mod.legacy, (Ptr{Ptr{Cvoid}},))
+    @eval mod value() = 6
+    new_child, _ = Native.create_job(mod.changing, (Ptr{Int},))
+    try
+        GPUCompiler.deferred_codegen_jobs[mod.legacy_id] = old_child
+        ir = llvm(mod.legacy)
+        @test child(ir, 6) !== nothing && child(ir, 5) === nothing
+
+        GPUCompiler.deferred_codegen_jobs[mod.legacy_id] = new_child
+        ir = sprint(io->GPUCompiler.code_llvm(io, old_parent; debuginfo=:none, dump_module=true))
+        @test child(ir, 5) !== nothing && child(ir, 6) === nothing
     finally
         delete!(GPUCompiler.deferred_codegen_jobs, mod.legacy_id)
     end

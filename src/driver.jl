@@ -265,7 +265,11 @@ end
 
 # the job a request specifies, for the job whose module contains it
 function deferred_job(@nospecialize(spec), @nospecialize(job::CompilerJob))
-    spec isa CompilerJob && return spec
+    if spec isa CompilerJob
+        # A deferred job is linked into the module of `job`, so it is compiled in the world
+        # of `job`.
+        return spec.world == job.world ? spec : CompilerJob(spec; world=job.world)
+    end
     ft, tt = spec
     return CompilerJob(methodinstance(ft, tt, method_table_view(job)), job.config, job.world)
 end
@@ -307,10 +311,10 @@ later (e.g. from `finish_ir!`), and it doesn't resolve them when compiling only 
 point (`only_entry=true`).
 
 `job` is compiled like the functions that [`deferred_codegen`](@ref) requests: as part of
-the requesting compilation, with its target and parameters nested in the requesting job's
-ones (see `nest_target` and `nest_params`), but otherwise with its own source, world and
-configuration (e.g. `kernel=false` for a function that is only called). Only kernels remain
-entry points.
+the requesting compilation, in the requesting job's world and with its target and parameters
+nested in the requesting job's ones (see `nest_target` and `nest_params`), but otherwise with
+its own source and configuration (e.g. `kernel=false` for a function that is only called).
+Only kernels remain entry points.
 
 The result is an LLVM pointer. To call the function, cast it to a pointer to the function's
 type (with `pointercast!`, which does nothing with opaque pointers). Once the request is
