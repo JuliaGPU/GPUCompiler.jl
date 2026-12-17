@@ -531,10 +531,12 @@ end
         backend = ExternalBackend(SPIRV_LLVM_Backend_jll.libspirv, "SPIRV")
         version = something(target.version, v"0.0")
         extensions = spirv_extensions(target)
+        # HACK: IGC can't link the i64 OpIAddCarry the back-end's loop passes emit above 0
+        opt_level = target.driver === :intel ? 0 : 2
         GC.@preserve extensions begin
             options = Ref(SPIRVCompileOptions(Int === Int64, version.major, version.minor,
                                               Base.unsafe_convert(Cstring, extensions),
-                                              #=opt_level=# 2))
+                                              opt_level))
             external_compile(backend, input, options,
                              "Failed to compile to SPIR-V with the SPIR-V back-end")
         end
