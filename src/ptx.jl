@@ -320,6 +320,12 @@ function optimize_module!(@nospecialize(job::CompilerJob{PTXCompilerTarget}),
                 # but Julia's pass sequence only invokes the simple unroller.
                 add!(fpm, LoopUnrollPass(; job.config.opt_level))
                 add!(fpm, instcombine_pass(job))        # clean-up redundancy
+
+                # Julia guards the load of a stack object that flows into a phi with a null
+                # check, which keeps the object in memory. InstCombine only folds that check
+                # once `RemoveJuliaAddrspacesPass` has run, after the last SROA of the main
+                # pipeline, so promote the objects it frees here.
+                add!(fpm, SROAPass())
                 add!(fpm, LoopPassManager(; use_memory_ssa=true)) do lpm
                     add!(lpm, LICMPass())           # the inner runtime check might be
                                                     # outer loop invariant

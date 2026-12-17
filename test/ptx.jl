@@ -199,6 +199,43 @@ LLVM.version() >= v"17" && @testset "alignment inference" begin
     end
 end
 
+@testset "stack objects copied through a loop" begin
+    # a struct carried through a loop is copied in and out of a dynamically indexed `Ref`;
+    # the copies of the loop-carried state can be promoted to registers, leaving the `Ref`
+    # as the only stack object
+    mod = @eval module $(gensym())
+        struct State
+            values::NTuple{63,Float32}
+            steps::Int32
+        end
+        @inline function advance(state::State, i)
+            updated = Ref(state)
+            GC.@preserve updated begin
+                ptr = Ptr{Float32}(Base.unsafe_convert(Ptr{State}, updated))
+                unsafe_store!(ptr, unsafe_load(ptr, mod1(5i, 63)) + 1f0, mod1(i, 63))
+            end
+            next = updated[]
+            return State(next.values, next.steps + Int32(1))
+        end
+        function kernel(out, start, steps, rounds)
+            state = State(start.values, steps)
+            for i in 1:rounds
+                state = advance(state, i + Int(state.steps))
+            end
+            unsafe_store!(out, state.values[1] + state.steps)
+            return
+        end
+    end
+    @test @filecheck begin
+        @check_label "define ptx_kernel void @{{.*}}kernel"
+        @check "alloca"
+        @check_not "alloca"
+        @check_not "llvm.memcpy"
+        PTX.code_llvm(mod.kernel, Tuple{Ptr{Float32},mod.State,Int32,Int};
+                      backend, kernel=true)
+    end
+end
+
 @testset "synchronization scopes" begin
     # front-ends spell scopes like LLVM's SPIR-V back-end; they're renamed for the target
     mod = @eval module $(gensym())
