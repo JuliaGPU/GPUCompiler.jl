@@ -1691,6 +1691,23 @@ end
     # LLVM keeps every analysis when a pass reports no change (#1183)
     mod = @eval module $(gensym())
         kernel(p) = (unsafe_store!(p, fma(unsafe_load(p), 2f0, 1f0)); nothing)
+
+        mutable struct Box
+            x::Float32
+        end
+        mutable struct Holder
+            b::Box
+        end
+        @noinline function store!(h, b)
+            h.b = b
+            return
+        end
+        function alloc_kernel(p)
+            h = Holder(Box(0f0))
+            store!(h, Box(unsafe_load(p)))
+            unsafe_store!(p, h.b.x)
+            return
+        end
     end
     function unoptimized(f)
         job, _ = Native.create_job(f, (Ptr{Float32},); kernel=true, jlruntime=false,
@@ -1704,6 +1721,35 @@ end
         @test GPUCompiler.CPUFeatures(job)(ir)
         @test !haskey(ir.functions, "julia.cpu.have_fma.f32")
         @test !GPUCompiler.CPUFeatures(job)(ir)
+
+        # a function pass may only change the function it runs on: here the kernel
+        # allocates, and the callee has a write barrier
+        calls(f, pred) = count(inst -> inst isa LLVM.CallInst &&
+                                       pred(inst.called_operand.name),
+                               (inst for bb in f.blocks for inst in bb.instructions))
+        allocs(f) = calls(f, ==("julia.gc_alloc_obj"))
+        barriers(f) = calls(f, name -> occursin("write_barrier", name))
+        function lower_gc_frame(target)
+            job, ir, meta = unoptimized(mod.alloc_kernel)
+            callee = only(f for f in ir.functions if !isempty(f.blocks) && barriers(f) > 0)
+            kernel = meta.entry
+            before = (; allocs=allocs(kernel), barriers=barriers(callee))
+            pass = GPUCompiler.LowerGCFrame(job, meta.relocations)
+            fun = target === :kernel ? kernel : callee
+            changed = pass(fun)
+            after = (; allocs=allocs(kernel), barriers=barriers(callee))
+            changed, pass(fun), before, after
+        end
+
+        changed, changed_again, before, after = lower_gc_frame(:kernel)
+        @test changed && !changed_again
+        @test before.allocs > 0 && after.allocs == 0
+        @test after.barriers == before.barriers > 0
+
+        changed, changed_again, before, after = lower_gc_frame(:callee)
+        @test changed && !changed_again
+        @test before.barriers > 0 && after.barriers == 0
+        @test after.allocs == before.allocs > 0
     end
 end
 

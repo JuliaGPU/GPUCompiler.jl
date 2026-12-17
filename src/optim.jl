@@ -691,6 +691,7 @@ function (self::LowerGCFrame)(fun::LLVM.Function)
 
         for use in collect(alloc_obj.uses)
             call = use.user::LLVM.CallInst
+            call.parent.parent == fun || continue
 
             # decode the call
             ops = call.arguments
@@ -710,8 +711,6 @@ function (self::LowerGCFrame)(fun::LLVM.Function)
 
             changed = true
         end
-
-        @compiler_assert isempty(alloc_obj.uses) self.job
     end
 
     # we don't care about write barriers. Julia 1.14 replaced `julia.write_barrier` with
@@ -723,11 +722,10 @@ function (self::LowerGCFrame)(fun::LLVM.Function)
 
         for use in collect(barrier.uses)
             call = use.user::LLVM.CallInst
+            call.parent.parent == fun || continue
             erase!(call)
             changed = true
         end
-
-        @compiler_assert isempty(barrier.uses) self.job
     end
 
     return changed
