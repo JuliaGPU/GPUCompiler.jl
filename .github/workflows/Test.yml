@@ -23,6 +23,19 @@ jobs:
         os: [ubuntu-24.04, ubuntu-24.04-arm, macOS-15, windows-2025]
         llvm_args: ['']
         coverage: ['true']
+        # GitHub's hosted macOS runners are scarce: jobs queue for hours, and some are
+        # never picked up. Pull requests only test the newest release on macOS, other
+        # events test every version. Little of what they test is specific to macOS, and
+        # the Buildkite Metal.jl step also runs on macOS.
+        exclude:
+          - os: 'macOS-15'
+            version: ${{ github.event_name == 'pull_request' && '1.10' || 'none' }}
+          - os: 'macOS-15'
+            version: ${{ github.event_name == 'pull_request' && '1.11' || 'none' }}
+          - os: 'macOS-15'
+            version: ${{ github.event_name == 'pull_request' && '1.12' || 'none' }}
+          - os: 'macOS-15'
+            version: ${{ github.event_name == 'pull_request' && 'nightly' || 'none' }}
         include:
           # code coverage recompiles the package instead of using its precompiled code,
           # which hides bugs in how that code interacts with methods back-ends define
@@ -39,9 +52,6 @@ jobs:
             os: 'ubuntu-24.04-arm'
             llvm_args: '--opaque-pointers'
           - version: '1.10'
-            os: 'macOS-15'
-            llvm_args: '--opaque-pointers'
-          - version: '1.10'
             os: 'windows-2025'
             llvm_args: '--opaque-pointers'
           - version: '1.11'
@@ -49,9 +59,6 @@ jobs:
             llvm_args: '--opaque-pointers'
           - version: '1.11'
             os: 'ubuntu-24.04-arm'
-            llvm_args: '--opaque-pointers'
-          - version: '1.11'
-            os: 'macOS-15'
             llvm_args: '--opaque-pointers'
           - version: '1.11'
             os: 'windows-2025'
