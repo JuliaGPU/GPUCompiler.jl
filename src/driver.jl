@@ -287,6 +287,29 @@ function deferred_job(@nospecialize(spec), @nospecialize(job::CompilerJob))
     return CompilerJob(methodinstance(ft, tt, method_table_view(job)), job.config, job.world)
 end
 
+# Requests, e.g. for deferred code generation or external calls, are calls of methods that
+# are identified by their specialization. They are kept from being inlined until `irgen`
+# has identified them in the functions it emitted, which they are then inlined into.
+
+# the definitions of the function emitted for an entry of `compiled`
+function emitted_definitions(mod::LLVM.Module, entry)
+    fs = LLVM.Function[]
+    for name in (entry.specfunc, entry.func)
+        name === nothing && continue
+        f = get(mod.functions, name, nothing)
+        (f === nothing || isdeclaration(f)) && continue
+        push!(fs, f)
+    end
+    return fs
+end
+
+# a request, once identified, can be inlined
+function inline_request!(f::LLVM.Function)
+    delete!(f.function_attributes, :noinline)
+    push!(f.function_attributes, EnumAttribute(:alwaysinline))
+    return
+end
+
 # In a module that Julia generated, give the legacy markers in the code of requests the
 # id of their request. Unlike the names of functions, that survives linking modules.
 function lower_deferred_requests!(mod::LLVM.Module, compiled)
@@ -297,17 +320,12 @@ function lower_deferred_requests!(mod::LLVM.Module, compiled)
         mi.def === deferred_codegen_request_method || continue
         _, ft, tt = Base.unwrap_unionall(mi.specTypes).parameters
         id = register_deferred_request((ft.parameters[1], tt.parameters[1]))
-        for name in (entry.specfunc, entry.func)
-            name === nothing && continue
-            f = get(mod.functions, name, nothing)
-            (f === nothing || isdeclaration(f)) && continue
+        for f in emitted_definitions(mod, entry)
             for bb in f.blocks, inst in bb.instructions
                 inst isa LLVM.CallInst && inst.called_operand == marker || continue
                 inst.operands[1] = ConstantInt(T_id, id)
             end
-            # with the request identified by its id, it can be inlined
-            delete!(f.function_attributes, :noinline)
-            push!(f.function_attributes, EnumAttribute(:alwaysinline))
+            inline_request!(f)
         end
     end
     return
@@ -595,6 +613,8 @@ end
             end
         end
     end
+
+    job.config.toplevel && check_external_functions(ir, compiled)
 
     exception_sites = ExceptionSite[]
     @tracepoint "IR post-processing" begin

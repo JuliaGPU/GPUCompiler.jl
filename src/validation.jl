@@ -318,7 +318,9 @@ function check_ir(job, mod::LLVM.Module, relocs::Relocations=Relocations(); comp
         end
     end
     callers = IRCallers()
-    errors = check_ir!(job, IRError[], mod, relocs, explain, callers)
+    # functions that libraries of device code provide
+    externals = compiled === nothing ? Set{String}() : external_functions(compiled)
+    errors = check_ir!(job, IRError[], mod, relocs, explain, callers, externals)
     unique!(errors)
     if !isempty(errors)
         throw(InvalidIRError(job, errors, explanations, callers))
@@ -328,9 +330,10 @@ function check_ir(job, mod::LLVM.Module, relocs::Relocations=Relocations(); comp
 end
 
 function check_ir!(job, errors::Vector{IRError}, mod::LLVM.Module, relocs::Relocations,
-                   explain=nothing, callers::IRCallers=IRCallers())
+                   explain=nothing, callers::IRCallers=IRCallers(),
+                   externals::Set{String}=Set{String}())
     for f in mod.functions
-        check_ir!(job, errors, f, relocs, explain, callers)
+        check_ir!(job, errors, f, relocs, explain, callers, externals)
     end
     check_constants!(job, errors, mod, relocs, callers)
 
@@ -341,12 +344,13 @@ function check_ir!(job, errors::Vector{IRError}, mod::LLVM.Module, relocs::Reloc
 end
 
 function check_ir!(job, errors::Vector{IRError}, f::LLVM.Function, relocs::Relocations,
-                   explain=nothing, callers::IRCallers=IRCallers())
+                   explain=nothing, callers::IRCallers=IRCallers(),
+                   externals::Set{String}=Set{String}())
     dl = f.parent.datalayout
     for bb in f.blocks, inst in bb.instructions
         nerrors = length(errors)
         if isa(inst, LLVM.CallInst)
-            check_ir!(job, errors, inst, relocs)
+            check_ir!(job, errors, inst, relocs, externals)
         elseif isa(inst, LLVM.LoadInst)
             check_ir!(job, errors, inst)
         end
@@ -608,7 +612,8 @@ function is_unknown_intrinsic_error(call::LLVM.CallInst)
     return constant_string(args[1]) == "llvmcall only supports intrinsic calls"
 end
 
-function check_ir!(job, errors::Vector{IRError}, inst::LLVM.CallInst, relocs::Relocations)
+function check_ir!(job, errors::Vector{IRError}, inst::LLVM.CallInst, relocs::Relocations,
+                   externals::Set{String}=Set{String}())
     bt = backtrace(inst)
     dest = inst.called_operand
     if isa(dest, LLVM.Function)
@@ -710,7 +715,8 @@ function check_ir!(job, errors::Vector{IRError}, inst::LLVM.CallInst, relocs::Re
             end
 
         # detect calls to undefined functions
-        elseif isdeclaration(dest) && !LLVM.isintrinsic(dest) && !isintrinsic(job, fn)
+        elseif isdeclaration(dest) && !LLVM.isintrinsic(dest) && !isintrinsic(job, fn) &&
+               !(fn in externals)
             # figure out if the function lives in the Julia runtime library
             if libjulia[] == C_NULL
                 paths = filter(Libdl.dllist()) do path

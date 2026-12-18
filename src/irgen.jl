@@ -84,6 +84,8 @@ function irgen(@nospecialize(job::CompilerJob))
     end
 
     # identify requests for deferred code generation, before linking or inlining anything
+    # (external calls first: they reject the names of markers the compiler interprets)
+    lower_external_calls!(mod, compiled)
     lower_deferred_requests!(mod, compiled)
 
     # rename and process the entry point
