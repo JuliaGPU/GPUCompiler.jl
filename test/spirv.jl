@@ -139,8 +139,8 @@ end
           ParamSpillPlan([SpilledParam(2, 256, 4, false)], 24)
     @test @filecheck begin
         @check_label "define spir_kernel void @_Z6kernel"
-        @check_same cond=opaque_ptrs "(ptr addrspace(1) {{.*}}readonly align 4 {{.*}}dereferenceable(256)"
-        @check_same cond=typed_ptrs "([64 x float] addrspace(1)* {{.*}}readonly align 4 {{.*}}dereferenceable(256)"
+        @check_same cond=gpu_opaque_ptrs "(ptr addrspace(1) {{.*}}readonly align 4 {{.*}}dereferenceable(256)"
+        @check_same cond=gpu_typed_ptrs "([64 x float] addrspace(1)* {{.*}}readonly align 4 {{.*}}dereferenceable(256)"
         @check_not "alloca"
         @check "load {{.*}}addrspace(1)"
         SPIRV.code_llvm(mod.kernel, tt; backend, kernel=true, kernel_param_budget=271)
@@ -151,8 +151,8 @@ end
           ParamSpillPlan([SpilledParam(2, 256, 4, true)], 152)
     @test @filecheck begin
         @check_label "define spir_kernel void @_Z8noinline"
-        @check_same cond=opaque_ptrs "(ptr addrspace(1) {{.*}}readonly align 4 {{.*}}dereferenceable(256) %"
-        @check_same cond=typed_ptrs "([64 x float] addrspace(1)* {{.*}}readonly align 4 {{.*}}dereferenceable(256) %"
+        @check_same cond=gpu_opaque_ptrs "(ptr addrspace(1) {{.*}}readonly align 4 {{.*}}dereferenceable(256) %"
+        @check_same cond=gpu_typed_ptrs "([64 x float] addrspace(1)* {{.*}}readonly align 4 {{.*}}dereferenceable(256) %"
         @check "alloca [64 x float], align 4"
         @check "call void @llvm.memcpy.p0{{.*}}.p1{{.*}}i64 256, i1 false)"
         SPIRV.code_llvm(mod.noinline, tt; backend, kernel=true, kernel_param_budget=200,
@@ -194,7 +194,7 @@ end
     end
     tt = Tuple{Core.LLVMPtr{Float32,1},NTuple{64,Float32},Int}
 
-    if opaque_ptrs
+    if gpu_opaque_ptrs
         # references become generic pointers. the kernel's `byval` argument and its stack
         # slots stay in private memory, cast to generic where passed by reference.
         @test @filecheck begin
@@ -223,7 +223,10 @@ end
             SPIRV.code_llvm(mod.checked_kernel, Tuple{Core.LLVMPtr{Float32,1},Int}; backend,
                             kernel=true, dump_module=true, supports_generic_pointers=true)
         end
+    end
 
+    # Spilling runs before the move to libLLVMGPU, in Julia's LLVM.
+    if opaque_ptrs
         # a function that isn't inlined, taking both a stack slot and an argument passed
         # through memory
         @test SPIRV.code_execution(mod.kernel, tt; backend, supports_generic_pointers=true,
@@ -246,9 +249,9 @@ end
         @check_label "define spir_kernel void @_Z6kernel"
         @check_not "addrspace(4)"
         SPIRV.code_llvm(mod.kernel, tt; backend, kernel=true, dump_module=true,
-                        supports_generic_pointers=typed_ptrs)
+                        supports_generic_pointers=gpu_typed_ptrs)
     end
-    asm, _ = SPIRV.code_execution(mod.kernel, tt; backend, supports_generic_pointers=typed_ptrs)
+    asm, _ = SPIRV.code_execution(mod.kernel, tt; backend, supports_generic_pointers=gpu_typed_ptrs)
     @test !occursin("GenericPointer", asm)
 
     # as without optimization, when they remain in Julia's address spaces
@@ -436,13 +439,13 @@ end
     @test @filecheck begin
         @check_label "define spir_kernel void @_Z6kernel"
         @check "gpu_report_exception_name("
-        @check_same cond=opaque_ptrs "ptr addrspace(1) @exception"
-        @check_same cond=typed_ptrs "i8 addrspace(1)* getelementptr inbounds ({{.*}} @exception"
+        @check_same cond=gpu_opaque_ptrs "ptr addrspace(1) @exception"
+        @check_same cond=gpu_typed_ptrs "i8 addrspace(1)* getelementptr inbounds ({{.*}} @exception"
         @check "gpu_report_exception_frame(i32 1,"
-        @check_same cond=opaque_ptrs "ptr addrspace(1) @di_func"
-        @check_same cond=opaque_ptrs "ptr addrspace(1) @di_file"
-        @check_same cond=typed_ptrs "i8 addrspace(1)* getelementptr inbounds ({{.*}} @di_func"
-        @check_same cond=typed_ptrs "i8 addrspace(1)* getelementptr inbounds ({{.*}} @di_file"
+        @check_same cond=gpu_opaque_ptrs "ptr addrspace(1) @di_func"
+        @check_same cond=gpu_opaque_ptrs "ptr addrspace(1) @di_file"
+        @check_same cond=gpu_typed_ptrs "i8 addrspace(1)* getelementptr inbounds ({{.*}} @di_func"
+        @check_same cond=gpu_typed_ptrs "i8 addrspace(1)* getelementptr inbounds ({{.*}} @di_file"
         SPIRV.code_llvm(mod.kernel, Tuple{}; backend, kernel=true, debug_level=2, optimize=false)
     end
 
@@ -691,8 +694,11 @@ end
                                        kernel=true, backend)
         JuliaContext() do ctx
             ir, meta = GPUCompiler.compile(:llvm, job; kwargs...)
-            @test all(!endswith(gv.name, "_box") for gv in ir.globals)
-            @test [f for f in ir.functions if !LLVM.isdeclaration(f)] == [meta.entry]
+            # (with the llvmgpu toolchain, the IR belongs to another LLVM library)
+            context!(context(ir)) do
+                @test all(!endswith(gv.name, "_box") for gv in ir.globals)
+                @test [f for f in ir.functions if !LLVM.isdeclaration(f)] == [meta.entry]
+            end
             dispose(ir)
         end
 

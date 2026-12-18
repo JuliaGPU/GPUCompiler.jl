@@ -66,3 +66,13 @@ end
         @test_throws GPUCompiler.InvalidIRError BPF.code_execution(mod.kernel, (Int,))
     end
 end
+
+@testset "i128 alignment" begin
+    # The same implicit alignment can mean 8 bytes to Julia's LLVM and 16 to
+    # libLLVMGPU. Check the actual field offset after optimization.
+    job, _ = BPF.create_job(identity, Tuple{Int})
+    GPUCompiler.compile(:llvm, job) do ir, _
+        typ = LLVM.StructType([LLVM.Int8Type(), LLVM.Int128Type()])
+        @test LLVM.offsetof(ir.datalayout, typ, 2) == fieldoffset(Tuple{Int8,Int128}, 2)
+    end
+end
