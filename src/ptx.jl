@@ -127,7 +127,7 @@ function backend_llvm_version(target::PTXCompilerTarget)
     target.backend === :nvvm && return nothing
     # (without the back-end, `mcgen` reports a clearer error)
     if TOOLCHAIN === :julia &&
-       isavailable(NVPTX_LLVM_Backend_jll) && NVPTX_LLVM_Backend_jll.is_available()
+       isavailable(NVPTX_LLVM_Backend_jll) && Base.invokelatest(NVPTX_LLVM_Backend_jll.is_available)
         return llvm_version(ExternalBackend(NVPTX_LLVM_Backend_jll.libnvptx, "NVPTX"))
     end
     return @invoke backend_llvm_version(target::AbstractCompilerTarget)

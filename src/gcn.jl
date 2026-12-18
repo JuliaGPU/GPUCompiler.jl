@@ -345,7 +345,7 @@ end
 function backend_llvm_version(target::GCNCompilerTarget)
     # (without the back-end, `mcgen` reports a clearer error)
     if TOOLCHAIN === :julia && target.backend === :external &&
-       isavailable(AMDGPU_LLVM_Backend_jll) && AMDGPU_LLVM_Backend_jll.is_available()
+       isavailable(AMDGPU_LLVM_Backend_jll) && Base.invokelatest(AMDGPU_LLVM_Backend_jll.is_available)
         return llvm_version(ExternalBackend(AMDGPU_LLVM_Backend_jll.libamdgpu, "AMDGPU"))
     end
     return @invoke backend_llvm_version(target::AbstractCompilerTarget)

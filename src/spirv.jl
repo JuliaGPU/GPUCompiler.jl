@@ -127,7 +127,7 @@ function backend_llvm_version(target::SPIRVCompilerTarget)
     target.backend === :khronos && return nothing
     # (without the back-end, `mcgen` reports a clearer error)
     if TOOLCHAIN === :julia &&
-       isavailable(SPIRV_LLVM_Backend_jll) && SPIRV_LLVM_Backend_jll.is_available()
+       isavailable(SPIRV_LLVM_Backend_jll) && Base.invokelatest(SPIRV_LLVM_Backend_jll.is_available)
         return llvm_version(ExternalBackend(SPIRV_LLVM_Backend_jll.libspirv, "SPIRV"))
     end
     return @invoke backend_llvm_version(target::AbstractCompilerTarget)
