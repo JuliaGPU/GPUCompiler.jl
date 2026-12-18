@@ -78,6 +78,8 @@ include("runtime.jl")
 include("deprecated.jl")
 include("jlgen.jl")
 include("bindings.jl")
+include("external.jl")
+@public external_call, external_libraries
 include("irgen.jl")
 include("param_spill.jl")
 include("exception_sites.jl")

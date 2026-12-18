@@ -276,3 +276,39 @@ precompile_test_harness("Deferred codegen") do load_path
         end
     end
 end
+
+precompile_test_harness("External calls") do load_path
+    create_standalone(load_path, "ExternalCompiler", "native.jl")
+
+    write(joinpath(load_path, "ExternalKernels.jl"), :(
+        module ExternalKernels
+        import ExternalCompiler, GPUCompiler
+        struct Lib end
+        square(x) = GPUCompiler.external_call(Lib(), Val(:square), Float32, Tuple{Float32}, x)
+        kernel(p) = (unsafe_store!(p, square(unsafe_load(p))); return)
+        # (also when inlined at the call site)
+        forced(p) = (unsafe_store!(p, @inline GPUCompiler.external_call(
+                         Lib(), Val(:square), Float32, Tuple{Float32}, unsafe_load(p))); return)
+        for f in (kernel, forced)
+            job, _ = ExternalCompiler.Native.create_job(f, (Ptr{Float32},))
+            precompile(job)
+        end
+        end) |> string)
+    Base.compilecache(Base.PkgId("ExternalKernels"), stderr, stdout)
+
+    @eval let
+        import ExternalCompiler, ExternalKernels
+
+        # the library is found in code inferred while precompiling
+        for f in (ExternalKernels.kernel, ExternalKernels.forced)
+            job, _ = ExternalCompiler.Native.create_job(f, (Ptr{Float32},); validate=true)
+            mi = GPUCompiler.methodinstance(typeof(f), Tuple{Ptr{Float32}})
+            @test check_presence(mi, GPUCompiler.cache_owner(job))
+            JuliaContext() do ctx
+                ir, meta = GPUCompiler.compile(:llvm, job)
+                @test GPUCompiler.external_libraries(ir, meta.compiled) ==
+                      Dict("square" => ExternalKernels.Lib())
+            end
+        end
+    end
+end
