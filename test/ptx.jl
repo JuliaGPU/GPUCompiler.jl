@@ -500,6 +500,87 @@ end
     @test occursin("atom.acquire.sys.cas.b32", asm)
 end
 
+@testset "floating-point atomics" begin
+    # (typed-pointer IR, which also parses with opaque pointers)
+    mod = @eval module $(gensym())
+        import Core: LLVMPtr
+        global_fadd(p, v) = Base.llvmcall("""
+            %p = bitcast i8 addrspace(1)* %0 to float addrspace(1)*
+            %old = atomicrmw fadd float addrspace(1)* %p, float %1 monotonic, align 4
+            ret float %old""", Float32, Tuple{LLVMPtr{UInt8,1}, Float32}, p, v)
+        global_fsub(p, v) = Base.llvmcall("""
+            %p = bitcast i8 addrspace(1)* %0 to float addrspace(1)*
+            %old = atomicrmw fsub float addrspace(1)* %p, float %1 monotonic, align 4
+            ret float %old""", Float32, Tuple{LLVMPtr{UInt8,1}, Float32}, p, v)
+        shared_fadd(p, v) = Base.llvmcall("""
+            %p = bitcast i8 addrspace(3)* %0 to float addrspace(3)*
+            %old = atomicrmw fadd float addrspace(3)* %p, float %1 monotonic, align 4
+            ret float %old""", Float32, Tuple{LLVMPtr{UInt8,3}, Float32}, p, v)
+        generic_fadd(p, v) = Base.llvmcall("""
+            %p = inttoptr i64 %0 to float*
+            %old = atomicrmw fadd float* %p, float %1 monotonic, align 4
+            ret float %old""", Float32, Tuple{Ptr{Float32}, Float32}, p, v)
+        others(p) = Base.llvmcall("""
+            %h = bitcast i8 addrspace(1)* %0 to half addrspace(1)*
+            %d = bitcast i8 addrspace(1)* %0 to double addrspace(1)*
+            %f = bitcast i8 addrspace(1)* %0 to float addrspace(1)*
+            %i = bitcast i8 addrspace(1)* %0 to i32 addrspace(1)*
+            %a = atomicrmw fadd half addrspace(1)* %h, half 0xH3C00 monotonic, align 2
+            %b = atomicrmw fadd double addrspace(1)* %d, double 1.0 monotonic, align 8
+            %c = atomicrmw fmax float addrspace(1)* %f, float 1.0 monotonic, align 4
+            %e = atomicrmw add i32 addrspace(1)* %i, i32 1 monotonic, align 4
+            ret void""", Cvoid, Tuple{LLVMPtr{UInt8,1}}, p)
+    end
+    f32_atomics = ((mod.global_fadd, Core.LLVMPtr{UInt8,1}), (mod.global_fsub, Core.LLVMPtr{UInt8,1}),
+                   (mod.shared_fadd, Core.LLVMPtr{UInt8,3}), (mod.generic_fadd, Ptr{Float32}))
+    function atomics(f, types; kwargs...)
+        ir = sprint(io->PTX.code_llvm(io, f, types; backend, raw=true, kwargs...))
+        return filter(contains("atomicrmw"), split(ir, '\n'))
+    end
+
+    # single-precision additions and subtractions may ignore the denormal mode, in every
+    # address space, unless the target withholds that
+    for unsafe_fp_atomics in (true, false), (f, P) in f32_atomics
+        tagged = unsafe_fp_atomics && backend === :nvptx
+        rmw = atomics(f, Tuple{P, Float32}; unsafe_fp_atomics)
+        @test !isempty(rmw)
+        @test all(rmw) do inst
+            contains(inst, "!atomic.ignore.denormal.mode") == tagged
+        end
+    end
+
+    # other formats don't flush, and other operations need a compare-and-swap loop anyway
+    rmw = atomics(mod.others, Tuple{Core.LLVMPtr{UInt8,1}})
+    @test length(rmw) == 4
+    @test !any(contains("atomic.ignore.denormal.mode"), rmw)
+
+    job, _ = PTX.create_job(mod.global_fadd, Tuple{Core.LLVMPtr{UInt8,1}, Float32}; backend)
+    strict, _ = PTX.create_job(mod.global_fadd, Tuple{Core.LLVMPtr{UInt8,1}, Float32};
+                               backend, unsafe_fp_atomics=false)
+    @test hash(job.config.target) != hash(strict.config.target)
+
+    # without the permission, LLVM 24's NVPTX only selects `atom.add.f32` where it flushes
+    # subnormals as the denormal mode says to: on global memory when flushing (`fastmath`),
+    # on shared memory otherwise, and never on generic memory
+    if backend === :nvptx
+        major, minor, patch = Ref{Cuint}(), Ref{Cuint}(), Ref{Cuint}()
+        @ccall NVPTX_LLVM_Backend_jll.libnvptx.NVPTXGetLLVMVersion(
+            major::Ref{Cuint}, minor::Ref{Cuint}, patch::Ref{Cuint})::Cvoid
+        strict_backend = major[] >= 24
+        for unsafe_fp_atomics in (true, false), fastmath in (false, true),
+            (f, P, matches) in ((mod.global_fadd, Core.LLVMPtr{UInt8,1}, fastmath),
+                                (mod.shared_fadd, Core.LLVMPtr{UInt8,3}, !fastmath),
+                                (mod.generic_fadd, Ptr{Float32}, false),
+                                (mod.global_fsub, Core.LLVMPtr{UInt8,1}, fastmath))
+            native = unsafe_fp_atomics || matches || !strict_backend
+            asm = sprint(io->PTX.code_native(io, f, Tuple{P, Float32};
+                                             backend, fastmath, unsafe_fp_atomics))
+            @test occursin(r"atom\.[\w.]*add\.f32", asm) == native
+            @test occursin(r"atom\.[\w.]*cas\.b32", asm) == !native
+        end
+    end
+end
+
 @testset "kernel state survives a runtime rebuild" begin
     # Clearing the runtime cache forces the library link inside `emit_llvm` to rebuild
     # the runtime (nested compilation); the kernel must still get its state argument

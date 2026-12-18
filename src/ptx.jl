@@ -55,6 +55,15 @@ Base.@kwdef struct PTXCompilerTarget <: AbstractCompilerTarget
     # under Windows, or Tegra GPUs before sm_72.
     system_atomics::Bool = true
 
+    # may floating-point atomic read-modify-writes ignore the denormal mode? PTX's
+    # `atom.add.f32` flushes subnormals on global memory but not on shared memory, so with
+    # either mode the NVPTX back-end (from LLVM 24 on) has to emit a compare-and-swap loop
+    # for some single-precision additions and subtractions unless it may ignore the mode.
+    # this applies to the whole module, so to all kernels compiled into it if any of them
+    # enables it. disabling it only withholds the permission: older back-ends ignore the
+    # mode regardless, and IR can grant the permission itself.
+    unsafe_fp_atomics::Bool = true
+
     # deprecated; remove with next major version
     exitable::Union{Nothing,Bool} = nothing
     unreachable::Union{Nothing,Bool} = nothing
@@ -75,6 +84,7 @@ function Base.hash(target::PTXCompilerTarget, h::UInt)
     h = hash(target.fastmath, h)
     h = hash(target.fma_contraction, h)
     h = hash(target.system_atomics, h)
+    h = hash(target.unsafe_fp_atomics, h)
 
     h
 end
@@ -174,6 +184,7 @@ function Base.show(io::IO, @nospecialize(job::CompilerJob{PTXCompilerTarget}))
     job.config.target.maxregs !== nothing && print(io, ", maxregs=$(job.config.target.maxregs)")
     job.config.target.fastmath && print(io, ", fast math enabled")
     job.config.target.fma_contraction || print(io, ", FMA contraction disabled")
+    job.config.target.unsafe_fp_atomics || print(io, ", unsafe FP atomics disabled")
 end
 
 const ptx_intrinsics = ("vprintf", "__assertfail", "malloc", "free")
@@ -357,10 +368,14 @@ function finish_ir!(@nospecialize(job::CompilerJob{PTXCompilerTarget}), mod::LLV
     # PTX has no atomics on the stack, and NVPTX doesn't legalize them
     lower_local_atomics!(mod)
 
+    target = job.config.target
+    if target.unsafe_fp_atomics && target.backend === :nvptx
+        annotate_fp_atomics!(mod)
+    end
+
     if job.config.kernel
         # functions that aren't inlined get a generic pointer to a parameter (`cvta.param`),
         # which NVPTX supports from sm_70 with PTX ISA 7.7
-        target = job.config.target
         calls = target.backend === :nvvm || (target.cap >= v"7.0" && target.ptx >= v"7.7")
         entry = read_byval_in_place!(job, mod, entry; calls)
     end
@@ -846,6 +861,36 @@ function lower_local_atomics!(mod::LLVM.Module)
             add!(pb, AlwaysInlinerPass())
             run!(pb, mod)
         end
+    end
+
+    end
+    return changed
+end
+
+
+## floating-point atomics
+
+# PTX's `atom.add.f32` flushes subnormals to zero on global memory, but not on shared
+# memory, while its other floating-point formats never flush. Since LLVM 24
+# (llvm/llvm-project#231429), NVPTX only selects the instruction when that matches the
+# function's denormal mode, and otherwise expands the operation into a compare-and-swap
+# loop, unless the operation carries `!atomic.ignore.denormal.mode`. Clang attaches it for
+# CUDA C's `atomicAdd`; `annotate_fp_atomics!` attaches it to every such operation, whichever
+# front-end emitted it, which keeps the native instruction older versions of LLVM selected.
+# (Earlier versions of LLVM don't know the metadata, and ignore it.)
+function annotate_fp_atomics!(mod::LLVM.Module)
+    changed = false
+    @tracepoint "annotate floating-point atomics" begin
+
+    md = MDNode(Metadata[])
+    for f in mod.functions, bb in f.blocks, inst in bb.instructions
+        inst isa LLVM.AtomicRMWInst || continue
+        inst.binop in (LLVM.AtomicRMWBinOp.FAdd, LLVM.AtomicRMWBinOp.FSub) || continue
+        # (NVPTX implements `fsub` as the `fadd` of the negated value)
+        inst.value_type isa LLVM.FloatType || continue
+        haskey(inst.metadata, "atomic.ignore.denormal.mode") && continue
+        inst.metadata["atomic.ignore.denormal.mode"] = md
+        changed = true
     end
 
     end
