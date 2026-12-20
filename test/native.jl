@@ -4525,6 +4525,34 @@ end
     @test !occursin(r"@(enzyme_)?(julia|j)_kernel", ir)
 end
 
+@testset "Mock Enzyme nested" begin
+    # A derivative of a function that requests a derivative itself (higher-order AD,
+    # JuliaGPU/GPUCompiler.jl#629): the nested job is compiled into the primal module of the
+    # outer one before the latter is transformed, rather than leaving an opaque marker.
+    mod = @eval module $(gensym())
+        import ..Enzyme
+        inner(a) = (a[1] = a[1]^2; return)
+        function middle(a)
+            ptr = Enzyme.deferred_codegen(typeof(inner), Tuple{Vector{Float64}})
+            ccall(ptr, Cvoid, (Vector{Float64},), a)
+            return
+        end
+        function outer(a)
+            ptr = Enzyme.deferred_codegen(typeof(middle), Tuple{Vector{Float64}})
+            ccall(ptr, Cvoid, (Vector{Float64},), a)
+            return
+        end
+    end
+    empty!(Enzyme.nested_primal_markers)
+    ir = sprint(io->Native.code_llvm(io, mod.outer, Tuple{Vector{Float64}};
+                                     debuginfo=:none, dump_module=true))
+    @test !occursin("deferred_codegen", ir)
+    # both the job for `middle` and the one for `inner` (nested in it) were compiled, and
+    # the primal module of neither had a marker left
+    @test Enzyme.nested_primal_markers == [false, false]
+    @test occursin(r"@enzyme_(julia|j)_inner_[0-9]+", ir)
+end
+
 @testset "Mock Enzyme toplevel" begin
     # Enzyme jobs can also be compiled directly, returning the entry point Enzyme generated.
     # the primal function is inferred with Enzyme's own interpreter.

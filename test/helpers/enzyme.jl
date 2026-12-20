@@ -70,6 +70,9 @@ else
     CC.code_cache(interp::MockInterpreter) = CC.code_cache(interp.inner)
 end
 
+# for every nested job, whether its primal module still had markers when "differentiated"
+const nested_primal_markers = Bool[]
+
 function GPUCompiler.compile_unhooked(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     config = job.config
     primal_target = (job.config.target::EnzymeTarget).target
@@ -90,7 +93,12 @@ function GPUCompiler.compile_unhooked(output::Symbol, job::CompilerJob{<:EnzymeT
     )
     primal_job = CompilerJob(job.source, primal_config, job.world)
     @assert output === :llvm
-    ir, meta = GPUCompiler.compile_unhooked(output, primal_job)
+    # like Enzyme.jl, which differentiates the primal module, have the derivatives the
+    # primal requests itself compiled into it (JuliaGPU/GPUCompiler.jl#629)
+    ir, meta = GPUCompiler.compile_unhooked(output, primal_job; resolve_nested_deferred=true)
+    if !config.toplevel
+        push!(nested_primal_markers, haskey(ir.functions, "deferred_codegen"))
+    end
 
     # Enzyme generates a new function that calls (a transformed version of) the primal, and
     # returns that as the entry point, with only the metadata GPUCompiler needs.
