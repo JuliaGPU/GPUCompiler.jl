@@ -911,14 +911,6 @@ function nvvm_reflect!(@nospecialize(job::CompilerJob), mod::LLVM.Module)
     changed = false
     @tracepoint "nvvmreflect" begin
 
-    # find and sanity check the nnvm-reflect function
-    # TODO: also handle the llvm.nvvm.reflect intrinsic
-    reflect_function = get(mod.functions, NVVM_REFLECT_FUNCTION, nothing)
-    reflect_function === nothing && return false
-    isdeclaration(reflect_function) || error("_reflect function should not have a body")
-    reflect_typ = reflect_function.function_type.return_type
-    isa(reflect_typ, LLVM.IntegerType) || error("_reflect's return type should be integer")
-
     # pull __CUDA_FTZ from the nvvm-reflect-ftz module flag (same source LLVM uses)
     ftz_val = 0
     if haskey(mod.flags, "nvvm-reflect-ftz")
@@ -931,73 +923,87 @@ function nvvm_reflect!(@nospecialize(job::CompilerJob), mod::LLVM.Module)
         end
     end
 
-    to_remove = []
-    for use in reflect_function.uses
-        call = use.user
-        isa(call, LLVM.CallInst) || continue
-        if length(call.operands) != 2
-            @error """Unrecognized format of __nvvm_reflect call:
-                      $(string(call))
-                      Wrong number of operands: expected 2, got $(length(call.operands))."""
-            continue
-        end
+    # the intrinsic is what clang's `__nvvm_reflect` builtin lowers to; it was overloaded
+    # on the pointer type before LLVM 17 (e.g. `llvm.nvvm.reflect.p0i8`)
+    reflect_functions = filter(collect(mod.functions)) do f
+        fn = LLVM.name(f)
+        fn == NVVM_REFLECT_FUNCTION || fn == "llvm.nvvm.reflect" ||
+            startswith(fn, "llvm.nvvm.reflect.")
+    end
+    for reflect_function in reflect_functions
+        isdeclaration(reflect_function) || error("_reflect function should not have a body")
+        reflect_typ = reflect_function.function_type.return_type
+        isa(reflect_typ, LLVM.IntegerType) || error("_reflect's return type should be integer")
 
-        # decode the string argument
-        if LLVM.version() >= v"17"
-            sym = call.operands[1]
-        else
-            str = call.operands[1]
-            if !isa(str, LLVM.ConstantExpr) || str.opcode != LLVM.Opcode.GetElementPtr
-                @safe_error """Unrecognized format of __nvvm_reflect call:
-                               $(string(call))
-                               Operand should be a GEP instruction, got a $(typeof(str)). Please file an issue."""
+        to_remove = []
+        for use in reflect_function.uses
+            call = use.user
+            isa(call, LLVM.CallInst) || continue
+            if length(call.operands) != 2
+                @error """Unrecognized format of __nvvm_reflect call:
+                          $(string(call))
+                          Wrong number of operands: expected 2, got $(length(call.operands))."""
                 continue
             end
-            sym = str.operands[1]
-            if isa(sym, LLVM.ConstantExpr) && sym.opcode == LLVM.Opcode.GetElementPtr
-                # CUDA 11.0 or below
-                sym = sym.operands[1]
+
+            # decode the string argument
+            if LLVM.version() >= v"17"
+                # e.g. clang puts the string in the constant address space
+                sym = strip_pointer_casts(call.operands[1])
+            else
+                str = call.operands[1]
+                if !isa(str, LLVM.ConstantExpr) || str.opcode != LLVM.Opcode.GetElementPtr
+                    @safe_error """Unrecognized format of __nvvm_reflect call:
+                                   $(string(call))
+                                   Operand should be a GEP instruction, got a $(typeof(str)). Please file an issue."""
+                    continue
+                end
+                sym = str.operands[1]
+                if isa(sym, LLVM.ConstantExpr) && sym.opcode == LLVM.Opcode.GetElementPtr
+                    # CUDA 11.0 or below
+                    sym = sym.operands[1]
+                end
             end
-        end
-        if !isa(sym, LLVM.GlobalVariable)
-            @safe_error """Unrecognized format of __nvvm_reflect call:
-                           $(string(call))
-                           Operand should be a global variable, got a $(typeof(sym)). Please file an issue."""
-            continue
-        end
-        sym_op = sym.initializer
-        if sym_op === nothing || !isstring(sym_op)
-            @safe_error """Unrecognized format of __nvvm_reflect call:
-                           $(string(call))
-                           Operand should be a constant string, got a $(typeof(sym_op)). Please file an issue."""
-            continue
-        end
-        reflect_arg = chop(String(sym_op))  # without the terminating NUL
+            if !isa(sym, LLVM.GlobalVariable)
+                @safe_error """Unrecognized format of __nvvm_reflect call:
+                               $(string(call))
+                               Operand should be a global variable, got a $(typeof(sym)). Please file an issue."""
+                continue
+            end
+            sym_op = sym.initializer
+            if sym_op === nothing || !isstring(sym_op)
+                @safe_error """Unrecognized format of __nvvm_reflect call:
+                               $(string(call))
+                               Operand should be a constant string, got a $(typeof(sym_op)). Please file an issue."""
+                continue
+            end
+            reflect_arg = chop(String(sym_op))  # without the terminating NUL
 
-        # match LLVM's NVVMReflectPass: unknown keys fold to 0.
-        reflect_val = if reflect_arg == "__CUDA_ARCH"
-            ConstantInt(reflect_typ,
-                        job.config.target.cap.major*100 + job.config.target.cap.minor*10)
-        elseif reflect_arg == "__CUDA_FTZ"
-            ConstantInt(reflect_typ, ftz_val)
-        else
-            ConstantInt(reflect_typ, 0)
+            # match LLVM's NVVMReflectPass: unknown keys fold to 0.
+            reflect_val = if reflect_arg == "__CUDA_ARCH"
+                ConstantInt(reflect_typ,
+                            job.config.target.cap.major*100 + job.config.target.cap.minor*10)
+            elseif reflect_arg == "__CUDA_FTZ"
+                ConstantInt(reflect_typ, ftz_val)
+            else
+                ConstantInt(reflect_typ, 0)
+            end
+
+            replace_uses!(call, reflect_val)
+            push!(to_remove, call)
+            changed = true
         end
 
-        replace_uses!(call, reflect_val)
-        push!(to_remove, call)
-        changed = true
-    end
+        # remove the calls to the function
+        for val in to_remove
+            @assert isempty(val.uses)
+            erase!(val)
+        end
 
-    # remove the calls to the function
-    for val in to_remove
-        @assert isempty(val.uses)
-        erase!(val)
-    end
-
-    # maybe also delete the function
-    if isempty(reflect_function.uses)
-        erase!(reflect_function)
+        # maybe also delete the function
+        if isempty(reflect_function.uses)
+            erase!(reflect_function)
+        end
     end
 
     end

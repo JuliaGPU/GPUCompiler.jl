@@ -199,6 +199,31 @@ LLVM.version() >= v"17" && @testset "alignment inference" begin
     end
 end
 
+# the reflected architecture is the device's, also when the in-process LLVM doesn't know it
+LLVM.version() >= v"17" && @testset "NVVM reflection" begin
+    mod = @eval module $(gensym())
+        # the key passed directly, and through an address space cast as clang does
+        arch() = Base.llvmcall(("""
+            @key = private unnamed_addr constant [12 x i8] c"__CUDA_ARCH\\00"
+            @key_const = private unnamed_addr addrspace(4) constant [12 x i8] c"__CUDA_ARCH\\00"
+            declare i32 @llvm.nvvm.reflect(ptr)
+            define i32 @entry() #0 {
+              %a = call i32 @llvm.nvvm.reflect(ptr @key)
+              %b = call i32 @llvm.nvvm.reflect(ptr addrspacecast (ptr addrspace(4) @key_const to ptr))
+              %v = add i32 %a, %b
+              ret i32 %v
+            }
+            attributes #0 = { alwaysinline }""", "entry"), Int32, Tuple{})
+        kernel(p) = (unsafe_store!(p, arch()); nothing)
+    end
+    @test @filecheck begin
+        @check_not "llvm.nvvm.reflect"
+        @check "store i32 2420"
+        PTX.code_llvm(mod.kernel, Tuple{Ptr{Int32}}; backend, cap=v"12.1", ptx=v"8.8",
+                      dump_module=true)
+    end
+end
+
 @testset "stack objects copied through a loop" begin
     # a struct carried through a loop is copied in and out of a dynamically indexed `Ref`;
     # the copies of the loop-carried state can be promoted to registers, leaving the `Ref`
