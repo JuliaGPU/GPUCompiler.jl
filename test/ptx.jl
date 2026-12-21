@@ -199,6 +199,73 @@ LLVM.version() >= v"17" && @testset "alignment inference" begin
     end
 end
 
+:NVPTX in LLVM.backends() && @testset "middle-end subtarget" begin
+    # the cost model needs the device's subtarget to know whether `half` pairs can be
+    # multiplied as a vector (issue #1191). both loads come first, as the pointers may alias
+    mod = @eval module $(gensym())
+        using Core.Intrinsics: pointerref, pointerset
+        function kernel(y, x)
+            a, b = pointerref(x, 1, 4), pointerref(x, 2, 2)
+            pointerset(y, Float16(60) * a + Float16(127), 1, 4)
+            pointerset(y, Float16(60) * b + Float16(127), 2, 2)
+            return
+        end
+    end
+    tt = Tuple{Ptr{Float16}, Ptr{Float16}}
+    @test @filecheck begin
+        @check_not "fmul half"
+        @check "fmul <2 x half>"
+        @check_not "fmul half"
+        PTX.code_llvm(mod.kernel, tt; backend)
+    end
+    # sm_52 has no `half` arithmetic, and libNVVM doesn't support it
+    backend === :nvptx && @test @filecheck begin
+        @check_not "fmul <2 x half>"
+        PTX.code_llvm(mod.kernel, tt; backend, cap=v"5.2")
+    end
+
+    # the CPU is the newest that the in-process LLVM knows, without architecture-specific
+    # features, and the PTX ISA isn't forced below what that CPU needs (which LLVM 22+
+    # rejects), as libNVVM targets ignore it
+    function machine_cpu(; kwargs...)
+        tm = GPUCompiler.llvm_machine(PTXCompilerTarget(; backend, kwargs...))
+        cpu = tm.cpu
+        dispose(tm)
+        return cpu
+    end
+    @test machine_cpu(cap=v"7.5") == "sm_75"
+    @test machine_cpu(cap=v"7.4") == "sm_72"
+    @test machine_cpu(cap=v"1.0") == ""
+    newest = machine_cpu(cap=v"99.0", ptx=v"99.0")
+    @test startswith(newest, "sm_") && isdigit(last(newest))
+    @test startswith(machine_cpu(cap=v"10.0", ptx=v"6.0"), "sm_")
+end
+
+# the reflected architecture is the device's, also when the in-process LLVM doesn't know it
+LLVM.version() >= v"17" && @testset "NVVM reflection" begin
+    mod = @eval module $(gensym())
+        # the key passed directly, and through an address space cast as clang does
+        arch() = Base.llvmcall(("""
+            @key = private unnamed_addr constant [12 x i8] c"__CUDA_ARCH\\00"
+            @key_const = private unnamed_addr addrspace(4) constant [12 x i8] c"__CUDA_ARCH\\00"
+            declare i32 @llvm.nvvm.reflect(ptr)
+            define i32 @entry() #0 {
+              %a = call i32 @llvm.nvvm.reflect(ptr @key)
+              %b = call i32 @llvm.nvvm.reflect(ptr addrspacecast (ptr addrspace(4) @key_const to ptr))
+              %v = add i32 %a, %b
+              ret i32 %v
+            }
+            attributes #0 = { alwaysinline }""", "entry"), Int32, Tuple{})
+        kernel(p) = (unsafe_store!(p, arch()); nothing)
+    end
+    @test @filecheck begin
+        @check_not "llvm.nvvm.reflect"
+        @check "store i32 2420"
+        PTX.code_llvm(mod.kernel, Tuple{Ptr{Int32}}; backend, cap=v"12.1", ptx=v"8.8",
+                      dump_module=true)
+    end
+end
+
 @testset "stack objects copied through a loop" begin
     # a struct carried through a loop is copied in and out of a dynamically indexed `Ref`;
     # the copies of the loop-carried state can be promoted to registers, leaving the `Ref`
