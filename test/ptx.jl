@@ -2184,6 +2184,10 @@ end
     end
 
     @test reflect("__CUDA_ARCH") == 750
+    @test reflect("__CUDA_PREC_SQRT") == 1
+    @test reflect("__CUDA_PREC_DIV") == 1
+    @test reflect("__CUDA_PREC_SQRT"; fastmath=true) == 0
+    @test reflect("__CUDA_PREC_DIV"; fastmath=true) == 0
     @test reflect("__CUDA_UNKNOWN") == 0
 end
 

@@ -935,7 +935,9 @@ end
 # This matches LLVM's NVVMReflectPass: `__CUDA_ARCH` is derived from the target
 # capability, `__CUDA_FTZ` is read from the `nvvm-reflect-ftz` module flag, and every
 # other key folds to 0. Knobs like denormal flushing or FMAD contraction must be
-# configured through module flags or LLVM fast-math flags, not here.
+# configured through module flags or LLVM fast-math flags, not here. The exceptions are
+# `__CUDA_PREC_SQRT` and `__CUDA_PREC_DIV`, which select precise libdevice implementations
+# unless fast math is enabled, like nvcc does (LLVM defaults these to approximations).
 const NVVM_REFLECT_FUNCTION = "__nvvm_reflect"
 function nvvm_reflect!(@nospecialize(job::CompilerJob), mod::LLVM.Module)
     changed = false
@@ -1000,6 +1002,8 @@ function nvvm_reflect!(@nospecialize(job::CompilerJob), mod::LLVM.Module)
                             job.config.target.cap.major*100 + job.config.target.cap.minor*10)
             elseif reflect_arg == "__CUDA_FTZ"
                 ConstantInt(reflect_typ, ftz_val)
+            elseif reflect_arg == "__CUDA_PREC_SQRT" || reflect_arg == "__CUDA_PREC_DIV"
+                ConstantInt(reflect_typ, !job.config.target.fastmath)
             else
                 ConstantInt(reflect_typ, 0)
             end
