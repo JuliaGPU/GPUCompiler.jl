@@ -8,6 +8,8 @@ using ExprTools: splitdef, combinedef
 
 using Libdl
 
+using GPUToolbox: @gcsafe_ccall
+
 using Preferences
 
 const ENABLE_TRACY = parse(Bool, @load_preference("tracy", "false"))
