@@ -7,24 +7,34 @@ import ..TestRuntime
 
 struct CompilerParams <: AbstractCompilerParams
     exception_sites::Bool
-    CompilerParams(exception_sites::Bool=false) = new(exception_sites)
+    emulate_fp64::Bool
+    CompilerParams(exception_sites::Bool=false, emulate_fp64::Bool=false) =
+        new(exception_sites, emulate_fp64)
 end
 GPUCompiler.runtime_module(::CompilerJob{<:Any,CompilerParams}) = TestRuntime
 GPUCompiler.uses_exception_sites(@nospecialize(job::CompilerJob{<:Any,CompilerParams})) =
     job.config.params.exception_sites
+GPUCompiler.device_libraries(job::CompilerJob{<:Any,CompilerParams}) =
+    job.config.params.emulate_fp64 ?
+    (GPUCompiler.runtime_library(TestRuntime), GPUCompiler.SoftFloat.softfloat_library()) :
+    (GPUCompiler.runtime_library(TestRuntime),)
+function GPUCompiler.legalize_device_ir!(job::CompilerJob{<:Any,CompilerParams}, mod::LLVM.Module)
+    job.config.params.emulate_fp64 && GPUCompiler.SoftFloat.legalize!(job, mod)
+    return
+end
 
 function create_job(@nospecialize(func), @nospecialize(types);
                    supports_fp16=true, supports_fp64=true, supports_bfloat16=false,
                    backend::Symbol, driver::Symbol=:generic, extensions::String="",
                    atomics::SPIRVAtomics=SPIRVAtomics(), exception_sites::Bool=false,
                    supports_generic_pointers::Bool=false,
-                   kwargs...)
+                   emulate_fp64::Bool=false, kwargs...)
     config_kwargs, kwargs = GPUToolbox.partition_kwargs(kwargs, GPUCompiler.CONFIG_KWARGS)
     source = methodinstance(typeof(func), Base.to_tuple_type(types), Base.get_world_counter())
     target = SPIRVCompilerTarget(; backend, validate=true, optimize=true, extensions, atomics,
                                    supports_generic_pointers,
                                    supports_fp16, supports_fp64, supports_bfloat16, driver)
-    params = CompilerParams(exception_sites)
+    params = CompilerParams(exception_sites, emulate_fp64)
     config = CompilerConfig(target, params; kernel=false, config_kwargs...)
     CompilerJob(source, config), kwargs
 end

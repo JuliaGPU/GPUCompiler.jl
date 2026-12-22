@@ -97,6 +97,7 @@ include("mcgen.jl")
 include("debug.jl")
 include("driver.jl")
 include("softfloat/SoftFloat.jl")
+@public SoftFloat
 
 # other reusable functionality
 include("execution.jl")
