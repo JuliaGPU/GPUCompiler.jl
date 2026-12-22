@@ -1050,6 +1050,11 @@ function compile_method_instance(@nospecialize(job::CompilerJob))
         debug_info_kind    = Cint(debug_info_kind),
         safepoint_on_entry = can_safepoint(job),
         gcstack_arg        = false)
+    if VERSION >= v"1.11"
+        # defaults to the session's `-g` level, which can mismatch the job's emission kind.
+        # always emit locations, as validation errors use them.
+        cgparams = (; debug_info_level = Cint(max(1, job.config.debug_level)), cgparams...)
+    end
     if VERSION < v"1.12.0-DEV.1667"
         cgparams = (; lookup = Base.unsafe_convert(Ptr{Nothing}, lookup_cb), cgparams... )
     end

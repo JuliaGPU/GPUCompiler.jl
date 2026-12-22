@@ -1327,6 +1327,23 @@ end
     @test dwarf_version(native_ir) == dwarf_version(julia_ir)
 end
 
+# Julia 1.10 always uses the session's debug level
+VERSION >= v"1.11" && @testset "debug level" begin
+    mod = @eval module $(gensym())
+        @noinline child(x) = x + 1
+        kernel(x) = child(x) * 2
+    end
+
+    # what Julia emits depends on the job's debug level, not on the session's. variables in a
+    # compile unit that only has line tables can crash LLVM.
+    for debug_level in 0:2
+        ir = sprint(io->Native.code_llvm(io, mod.kernel, Tuple{Int}; debug_level,
+                                         dump_module=true, raw=true))
+        @test occursin("!DILocation(", ir)
+        @test occursin("!DILocalVariable(", ir) == (debug_level == 2)
+    end
+end
+
 @testset "kernels may recurse" begin
     # unlike on GPUs, a kernel is an ordinary function that may be called from elsewhere
     mod = @eval module $(gensym())

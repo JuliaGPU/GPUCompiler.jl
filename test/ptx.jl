@@ -1100,8 +1100,8 @@ end
         end
     end
 
-    # the argument keeps its debug location (which Julia only emits when running with -g2)
-    if LLVM.version() >= v"18" && Base.JLOptions().debug_level >= 2
+    # the argument keeps its debug location
+    if LLVM.version() >= v"18"
         @test @filecheck begin
             @check "dbg{{.}}declare({{(metadata )?}}ptr addrspace(1) %"
             PTX.code_llvm(mod.kernel, tt; backend, kernel=true, kernel_param_budget=279,
