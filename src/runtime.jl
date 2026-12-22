@@ -19,32 +19,59 @@ using LLVM.Interop
 import Base: |
 
 
-## representation of a runtime method instance
+## representation of a library function
 
 # Sentinel for NUL-terminated string arguments whose pointer type depends on the target.
 struct StringPointer end
 
-struct RuntimeMethodInstance
-    # either a function defined here, or a symbol to fetch a target-specific definition
+"""
+    DeviceLibraryMethod(f, return_type, argument_types; llvm_name, always_inline=false,
+                        llvm_return_type=nothing, llvm_types=nothing)
+
+Describe one method of a [`JuliaLibrary`](@ref GPUCompiler.JuliaLibrary). GPUCompiler
+specializes `f` on the Julia types in `argument_types` and exports it as `llvm_name`.
+
+    DeviceLibraryMethod(exp, Float16, (Float16,); llvm_name="my_exp_f16")
+
+GPUCompiler checks the compiled signature against the LLVM types it derives from
+`return_type` and `argument_types`. To specify those types explicitly, pass zero-argument
+functions as `llvm_return_type` and `llvm_types`. They must return an LLVM type and a
+vector of LLVM types, respectively, in the current context.
+
+Set `always_inline=true` to mark the imported definition `alwaysinline` in LLVM.
+"""
+struct DeviceLibraryMethod
+    # A symbol names a runtime function supplied by the back-end.
     def::Union{Function,Symbol}
 
     return_type::Type
     types::Tuple
     name::Symbol
 
-    # LLVM types cannot be cached, so we can't put them in the runtime method instance.
-    # the actual types are constructed upon accessing them, based on a sentinel value:
-    #  - nothing: construct the LLVM type based on its Julia counterparts
-    #  - function: call this generator to get the type (when more control is needed)
+    # LLVM types belong to a context, so store their constructors.
     llvm_return_type::Union{Nothing, Function}
     llvm_types::Union{Nothing, Function}
     llvm_name::String
+
+    always_inline::Bool
 end
+
+DeviceLibraryMethod(f::Function, return_type::Type, types::Tuple; llvm_name::String,
+                    name::Symbol=nameof(f), always_inline::Bool=false,
+                    llvm_return_type=nothing, llvm_types=nothing) =
+    DeviceLibraryMethod(f, return_type, types, name, llvm_return_type, llvm_types,
+                        llvm_name, always_inline)
+
+# Bind a runtime signature to its back-end implementation.
+DeviceLibraryMethod(method::DeviceLibraryMethod, f::Function) =
+    DeviceLibraryMethod(f, method.return_type, method.types, method.name,
+                        method.llvm_return_type, method.llvm_types, method.llvm_name,
+                        method.always_inline)
 
 resolve_types(types::Tuple, string_type::Type) =
     map(typ -> typ === StringPointer ? string_type : typ, types)
 
-function llvm_function_type(rt::RuntimeMethodInstance, types::Tuple)
+function llvm_function_type(rt::DeviceLibraryMethod, types::Tuple)
     types = if rt.llvm_types === nothing
         LLVMType[convert(LLVMType, typ; allow_boxed=true) for typ in types]
     else
@@ -60,10 +87,10 @@ function llvm_function_type(rt::RuntimeMethodInstance, types::Tuple)
     LLVM.FunctionType(return_type, types)
 end
 
-Base.convert(::Type{LLVM.FunctionType}, rt::RuntimeMethodInstance) =
+Base.convert(::Type{LLVM.FunctionType}, rt::DeviceLibraryMethod) =
     llvm_function_type(rt, resolve_types(rt.types, Ptr{Cchar}))
 
-const methods = Dict{Symbol,RuntimeMethodInstance}()
+const methods = Dict{Symbol,DeviceLibraryMethod}()
 function get(name::Symbol)
     methods[name]
 end
@@ -82,9 +109,8 @@ end
 # with `julia_` or the function might clash with other compiled functions.
 function compile(def, return_type, types, llvm_return_type=nothing, llvm_types=nothing;
                  name=isa(def,Symbol) ? def : nameof(def), llvm_name="gpu_$name")
-    meth = RuntimeMethodInstance(def,
-                                 return_type, types, name,
-                                 llvm_return_type, llvm_types, llvm_name)
+    meth = DeviceLibraryMethod(def, return_type, types, name,
+                               llvm_return_type, llvm_types, llvm_name, false)
     if haskey(methods, name)
         error("Runtime function $name has already been registered!")
     end

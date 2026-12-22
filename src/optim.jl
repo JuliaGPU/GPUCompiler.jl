@@ -609,11 +609,11 @@ GPULowerCPUFeaturesPass(job) = ModulePass("GPULowerCPUFeatures", CPUFeatures(job
 # GC lowering introduces calls to `gc_pool_alloc` during optimization, long after the runtime
 # library was linked and internalized. linking it again then would import fresh copies of
 # the runtime functions it calls, as the existing ones are internal (and possibly optimized
-# to a different ABI). instead, `emit_llvm` links it up front and preserves its external
+# to a different ABI). instead, `link_device_libraries!` links it up front and preserves its external
 # linkage, so that its definition survives and its callable ABI remains intact, until
 # `GPUInternalizeRuntimePass` runs after GC lowering.
 function late_runtime_functions(@nospecialize(job::CompilerJob), mod::LLVM.Module)
-    rts = Runtime.RuntimeMethodInstance[]
+    rts = DeviceLibraryMethod[]
     if job.config.optimize && !uses_julia_runtime(job) &&
        haskey(mod.functions, "julia.gc_alloc_obj")
         push!(rts, Runtime.get(:gc_pool_alloc))
@@ -621,15 +621,11 @@ function late_runtime_functions(@nospecialize(job::CompilerJob), mod::LLVM.Modul
     return rts
 end
 
-# declare the late runtime functions `mod` needs but lacks, returning whether there were any
 function declare_late_runtime_functions!(@nospecialize(job::CompilerJob), mod::LLVM.Module)
-    declared = false
     for rt in late_runtime_functions(job, mod)
-        haskey(mod.functions, rt.llvm_name) && continue
-        LLVM.Function(mod, rt.llvm_name, runtime_function_type(job, rt))
-        declared = true
+        declare!(mod, rt.llvm_name, runtime_function_type(job, rt))
     end
-    return declared
+    return
 end
 
 struct InternalizeRuntime
@@ -650,11 +646,8 @@ end
 function (self::LinkLibraries)(mod::LLVM.Module)
     self.job.config.libraries || return false
 
-    # The runtime library, which is linked after the target libraries, and optimization
-    # can introduce target-library references after the normal library-linking phase has
-    # run. Give back-ends a second chance to resolve those references before they lower
-    # their own runtime intrinsics. This is a no-op for back-ends without a
-    # link_libraries! override.
+    # The optimizer and imported code can introduce calls that only the back-end's
+    # legacy linker knows how to resolve.
     link_libraries!(self.job, mod)
     return true
 end

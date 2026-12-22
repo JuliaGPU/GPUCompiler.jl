@@ -26,6 +26,27 @@ as [CUDA.jl](https://github.com/JuliaGPU/CUDA.jl), [AMDGPU.jl](https://github.co
 
 ## Development
 
+### Device libraries
+
+A kernel can call Julia functions from the GPU runtime and functions from vendor bitcode
+such as NVIDIA's libdevice. List the libraries in the order GPUCompiler should search them.
+For example, this back-end also exports a Julia implementation of `my_exp_f16`.
+
+```julia
+GPUCompiler.device_libraries(job::MyJob) =
+    (GPUCompiler.runtime_library(MyRuntime),
+     GPUCompiler.JuliaLibrary(:half_math, [
+         GPUCompiler.DeviceLibraryMethod(half_exp, Float16, (Float16,);
+                                         llvm_name="my_exp_f16")]),
+     GPUCompiler.BitcodeLibrary(:libdevice, "/path/to/libdevice.bc"))
+```
+
+GPUCompiler imports the functions that a kernel uses before optimizing it, so that they are
+optimized together. If library code has to be processed before that, implement
+`prepare_device_ir!`. See the docstrings of these functions for details.
+
+### Testing
+
 GPUCompiler.jl's own test suite runs on GitHub Actions. In addition, Buildkite runs the test
 suites of the GPU back-ends that build on GPUCompiler (CUDA.jl, AMDGPU.jl, Metal.jl, oneAPI.jl
 and OpenCL.jl) against the version of GPUCompiler being tested. These back-end tests run on

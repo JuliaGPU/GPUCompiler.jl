@@ -648,17 +648,16 @@ end
     end
 end
 
-@testset "kernel state survives a runtime rebuild" begin
-    # Clearing the runtime cache forces the library link inside `emit_llvm` to rebuild
-    # the runtime (nested compilation); the kernel must still get its state argument
-    # afterwards.
+@testset "kernel state survives compiling the runtime" begin
+    # Redefining a runtime function makes linking it, inside of `emit_llvm`, compile it again
+    # (nested compilation); the kernel must still get its state argument afterwards.
     mod = @eval module $(gensym())
         function kernel(x)
             x < 1 && throw(DivideError())
             return
         end
     end
-    Base.@lock GPUCompiler.runtime_libs_lock empty!(GPUCompiler.runtime_libs)
+    @eval PTX.PTXTestRuntime report_exception(ex) = return
     ir = sprint() do io
         PTX.code_llvm(io, mod.kernel, Tuple{Int}; backend, kernel=true, dump_module=true)
     end

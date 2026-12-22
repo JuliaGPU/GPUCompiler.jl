@@ -1102,8 +1102,8 @@ end
 # priming the cache with entries that cannot be easily inferred.
 prepare_job!(@nospecialize(job::CompilerJob)) = return
 
-# early extension point used to link-in external bitcode files.
-# this is typically used by downstream packages to link vendor libraries.
+# Legacy hook for back-ends that link bitcode themselves. Runs before the first search
+# of `device_libraries` and again after GPU GC lowering. Prefer `device_libraries`.
 link_libraries!(@nospecialize(job::CompilerJob), mod::LLVM.Module) = return
 
 """
