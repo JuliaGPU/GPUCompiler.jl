@@ -24,6 +24,24 @@ Instead, you should use one of the packages that builds on GPUCompiler.jl, such
 as [CUDA.jl](https://github.com/JuliaGPU/CUDA.jl), [AMDGPU.jl](https://github.com/JuliaGPU/AMDGPU.jl), [Reactant.jl](https://github.com/EnzymeAD/Reactant.jl), [Metal.jl](https://github.com/JuliaGPU/Metal.jl), [oneAPI.jl](https://github.com/JuliaGPU/oneAPI.jl), or [OpenCL.jl](https://github.com/JuliaGPU/OpenCL.jl).
 
 
+## Preferences
+
+Set this in `LocalPreferences.toml` (default: `true`; restart Julia after changes):
+
+```toml
+[GPUCompiler]
+runtime_codegen = false
+```
+
+Name GPUCompiler in `[deps]`, `[extras]` or `[weakdeps]` of an environment on the load path.
+For an indirect dependency, add `[extras]` with
+`GPUCompiler = "61eb1bfa-7361-4325-ad38-22787b887f55"` to that environment's `Project.toml`.
+
+`false` skips LLVM target initialization, deferred-codegen registration, REPL and compiler
+workloads, and compilation attempts error, including during precompilation and juliac builds.
+Generate kernels in a separate environment with code generation enabled. Back-ends must check
+`GPUCompiler.RUNTIME_CODEGEN` and skip compiler workloads when false; not all do yet.
+
 ## Development
 
 GPUCompiler.jl's own test suite runs on GitHub Actions. In addition, Buildkite runs the test

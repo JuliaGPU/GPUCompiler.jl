@@ -39,6 +39,7 @@ end
 # call `f` with a target machine for `target`, or with `nothing` if there is none, and dispose
 # of the target machine afterwards
 function with_llvm_machine(f, @nospecialize(target::AbstractCompilerTarget))
+    check_runtime_codegen()
     tm = llvm_machine(target)
     tm === nothing && return f(nothing)
     @dispose tm=tm begin

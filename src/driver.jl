@@ -40,6 +40,12 @@ end
 
 export compile
 
+@inline function check_runtime_codegen()
+    RUNTIME_CODEGEN || error("GPUCompiler runtime code generation is disabled. " *
+                            "Set the runtime_codegen preference to true and restart Julia to compile kernels.")
+    return
+end
+
 """
     run_compile_hook(job)
 
@@ -87,6 +93,7 @@ and dispose of it, within that block. The do-block form, `compile(f, target, job
 care of both.
 """
 function compile(target::Symbol, @nospecialize(job::CompilerJob))
+    check_runtime_codegen()
     run_compile_hook(job)
     return report_failure(job) do
         invoke_compiler(job) do job
@@ -112,6 +119,7 @@ end
 ```
 """
 function compile(f, target::Symbol, @nospecialize(job::CompilerJob))
+    check_runtime_codegen()
     return JuliaContext() do _
         result, meta = compile(target, job)
         ir = target === :llvm ? result : meta.ir
@@ -136,6 +144,7 @@ end
 
 function compile_unhooked(output::Symbol, @nospecialize(job::CompilerJob);
                           resolve_relocations::Bool=true)
+    check_runtime_codegen()
     if context(; throw_error=false) === nothing
         error("No active LLVM context. Use `JuliaContext()` do-block syntax to create one.")
     end
@@ -208,9 +217,15 @@ deferred_codegen(f::Val, tt::Val) = Base.@noinline deferred_codegen_request(f, t
 # image). The call is kept from being inlined (also when inlining the public wrapper), and
 # its opaque result from being folded. The id 0 is never looked up, and keeps this method
 # valid on the host (see `register_deferred_codegen`).
-@noinline function deferred_codegen_request(::Val{ft}, ::Val{tt}) where {ft,tt}
-    # TODO: add an edge to the child's method instance to support method redefinitions
-    ccall("extern deferred_codegen", llvmcall, Ptr{Cvoid}, (Int,), 0)
+@static if RUNTIME_CODEGEN
+    @noinline function deferred_codegen_request(::Val{ft}, ::Val{tt}) where {ft,tt}
+        # TODO: add an edge to the child's method instance to support method redefinitions
+        ccall("extern deferred_codegen", llvmcall, Ptr{Cvoid}, (Int,), 0)
+    end
+else
+    @noinline function deferred_codegen_request(::Val{ft}, ::Val{tt}) where {ft,tt}
+        check_runtime_codegen()
+    end
 end
 const deferred_codegen_request_method = which(deferred_codegen_request, Tuple{Val,Val})
 
@@ -447,6 +462,7 @@ end
 
 @locked function emit_llvm(@nospecialize(job::CompilerJob);
                            resolve_relocations::Bool=true)
+    check_runtime_codegen()
     ccall(:jl_generating_output, Cint, ()) == 1 && initialize_llvm_for_output()
 
     @tracepoint "IR generation" begin

@@ -10,6 +10,18 @@ using Libdl
 
 using Preferences
 
+"""
+    RUNTIME_CODEGEN::Bool
+
+Whether GPUCompiler may generate code, including during precompilation and image builds.
+Back-ends should skip compiler workloads when this compile-time preference is false.
+The `runtime_codegen` preference defaults to `true`; changes require restarting Julia.
+"""
+const RUNTIME_CODEGEN = let value = @load_preference("runtime_codegen", true)
+    value isa Bool || throw(ArgumentError("GPUCompiler preference runtime_codegen must be true or false (Boolean), got $(repr(value))."))
+    value
+end
+
 const ENABLE_TRACY = parse(Bool, @load_preference("tracy", "false"))
 
 """
@@ -57,6 +69,7 @@ const active_compile_hook = ScopedValue{Any}(nothing)
 const compile_failure_hook = ScopedValue{Any}(nothing)
 
 include("utils.jl")
+@public RUNTIME_CODEGEN
 @public run_compile_hook, with_compile_hook, emit_hooked_compilation
 include("mangling.jl")
 
@@ -97,10 +110,15 @@ include("execution.jl")
 include("static_assert.jl")
 include("reflection.jl")
 
-include("precompile.jl")
+if RUNTIME_CODEGEN
+    include("precompile.jl")
+end
 
 function __init__()
-    STDERR_HAS_COLOR[] = get(stderr, :color, false)
+    if RUNTIME_CODEGEN
+        # The trim verifier rejects the dynamically dispatched stderr color lookup.
+        STDERR_HAS_COLOR[] = get(stderr, :color, false)
+    end
     empty!(session_results_cache)
 
     @static if !HAS_INTEGRATED_CACHE
@@ -111,9 +129,11 @@ function __init__()
     @static if ENABLE_TRACY
         Tracy.@register_tracepoints()
     end
-    register_deferred_codegen()
-    initialize_llvm()
-    mark_llvm_initialized()
+    if RUNTIME_CODEGEN
+        register_deferred_codegen()
+        initialize_llvm()
+        mark_llvm_initialized()
+    end
 end
 
 end # module
