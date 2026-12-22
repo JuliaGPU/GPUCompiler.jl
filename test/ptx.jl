@@ -1898,7 +1898,7 @@ end
 
 @testset "fastmath" begin
     # `fastmath=true` on the target calls `apply_fastmath!` from
-    # `finish_linked_module!`, stamping `unsafe-fp-math` + fast-math flags on
+    # `prepare_device_ir!`, stamping `unsafe-fp-math` + fast-math flags on
     # every FP op and setting `denormal-fp-math-f32` so NVPTX picks the FTZ
     # variants. Sweep both axes (IR attributes + PTX selection) across the
     # flag.

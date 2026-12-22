@@ -279,7 +279,7 @@ function relocation_table_pointer(@nospecialize(job::CompilerJob{MetalCompilerTa
 end
 
 
-function finish_linked_module!(@nospecialize(job::CompilerJob{MetalCompilerTarget}), mod::LLVM.Module)
+function prepare_device_ir!(@nospecialize(job::CompilerJob{MetalCompilerTarget}), mod::LLVM.Module)
     # propagate `target.fastmath` as `@fastmath`-everywhere semantics, so the math-intrinsic
     # lowering in `finish_ir!` picks the relaxed `air.fast_*` functions. done here (post-link,
     # pre-optimize) so bodies pulled in from the runtime library get the flags too, mirroring
@@ -296,24 +296,6 @@ function finish_linked_module!(@nospecialize(job::CompilerJob{MetalCompilerTarge
     # are not inlined, so the runtime functions linked later can still be.
     for f in mod.functions
         isdeclaration(f) || push!(f.function_attributes, StringAttribute("no-builtins"))
-    end
-
-    target = job.config.target
-    maxthreads = max_work_group_size(target)
-    for f in kernels(mod)
-        if maxthreads !== nothing
-            push!(f.function_attributes,
-                  StringAttribute("max-work-group-size", string(maxthreads)))
-        end
-        if target.minthreads !== nothing
-            bounds = ntuple(i -> i <= length(target.minthreads) ? target.minthreads[i] : 1, 3)
-            push!(f.function_attributes, StringAttribute("work-group-size", join(bounds, ",")))
-        end
-    end
-
-    for f in kernels(mod)
-        # Change the kernel ABI only once, even if we import more code later.
-        f = pass_by_reference!(job, mod, f)
     end
 
     # emit the AIR and Metal version numbers as constants in the module. this makes it
@@ -348,6 +330,27 @@ function finish_linked_module!(@nospecialize(job::CompilerJob{MetalCompilerTarge
         run!(pb, mod)
     end
 
+    return
+end
+
+function finish_linked_module!(@nospecialize(job::CompilerJob{MetalCompilerTarget}), mod::LLVM.Module)
+    target = job.config.target
+    maxthreads = max_work_group_size(target)
+    for f in kernels(mod)
+        if maxthreads !== nothing
+            push!(f.function_attributes,
+                  StringAttribute("max-work-group-size", string(maxthreads)))
+        end
+        if target.minthreads !== nothing
+            bounds = ntuple(i -> i <= length(target.minthreads) ? target.minthreads[i] : 1, 3)
+            push!(f.function_attributes, StringAttribute("work-group-size", join(bounds, ",")))
+        end
+    end
+
+    for f in kernels(mod)
+        # Change the kernel ABI only once, even if we import more code later.
+        f = pass_by_reference!(job, mod, f)
+    end
     return
 end
 

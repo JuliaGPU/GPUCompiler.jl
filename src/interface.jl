@@ -1106,6 +1106,19 @@ prepare_job!(@nospecialize(job::CompilerJob)) = return
 # this is typically used by downstream packages to link vendor libraries.
 link_libraries!(@nospecialize(job::CompilerJob), mod::LLVM.Module) = return
 
+"""
+    prepare_device_ir!(job, mod)
+
+Set target attributes or fold queries about the target before optimization. For example,
+the PTX back-end folds libdevice's `__nvvm_reflect` calls and sets fast-math flags.
+
+This can run more than once on the same IR. Use `finish_linked_module!` for work that runs
+once, such as changing kernel arguments.
+"""
+prepare_device_ir!(@nospecialize(job::CompilerJob), mod::LLVM.Module) = return
+
+@public prepare_device_ir!
+
 # finalization of the module, before deferred codegen and optimization
 finish_module!(@nospecialize(job::CompilerJob), mod::LLVM.Module, entry::LLVM.Function) =
     entry

@@ -365,8 +365,8 @@ function finish_module!(@nospecialize(job::CompilerJob{PTXCompilerTarget}),
     return entry
 end
 
-function finish_linked_module!(@nospecialize(job::CompilerJob{PTXCompilerTarget}),
-                               mod::LLVM.Module)
+function prepare_device_ir!(@nospecialize(job::CompilerJob{PTXCompilerTarget}),
+                            mod::LLVM.Module)
     # fold `__nvvm_reflect` calls, now that libdevice has been linked. we do this
     # ourselves, and not from the in-process LLVM's NVVMReflectPass (scheduled by the
     # NVPTX TargetMachine's pipeline start callbacks since LLVM 17), because that pass

@@ -8,7 +8,7 @@ floating-point operation were wrapped in `@fastmath`. Sets `unsafe-fp-math="true
 as a function attribute and turns on all fast-math flags on eligible FP
 instructions.
 
-Back-ends should call this from `finish_linked_module!` when their target has
+Back-ends should call this from `prepare_device_ir!` when their target has
 fast math enabled. Set both the function attribute and the per-instruction
 flags: not every codegen hook reads both (e.g. LLVM 18's NVPTX
 `usePrecSqrtF32` only consults `TargetMachine.Options.UnsafeFPMath`, which

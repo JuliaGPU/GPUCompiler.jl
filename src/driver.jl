@@ -669,6 +669,7 @@ end
                 run!(InternalizePass(; preserved_gvs), ir, tm)
             end
 
+            prepare_device_ir!(job, ir)
             finish_linked_module!(job, ir)
             lower_syncscopes!(job, ir)
 
