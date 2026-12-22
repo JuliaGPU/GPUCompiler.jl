@@ -976,24 +976,9 @@ function nvvm_reflect!(@nospecialize(job::CompilerJob), mod::LLVM.Module)
                 continue
             end
 
-            # decode the string argument
-            if LLVM.version() >= v"17"
-                # e.g. clang puts the string in the constant address space
-                sym = strip_pointer_casts(call.operands[1])
-            else
-                str = call.operands[1]
-                if !isa(str, LLVM.ConstantExpr) || str.opcode != LLVM.Opcode.GetElementPtr
-                    @safe_error """Unrecognized format of __nvvm_reflect call:
-                                   $(string(call))
-                                   Operand should be a GEP instruction, got a $(typeof(str)). Please file an issue."""
-                    continue
-                end
-                sym = str.operands[1]
-                if isa(sym, LLVM.ConstantExpr) && sym.opcode == LLVM.Opcode.GetElementPtr
-                    # CUDA 11.0 or below
-                    sym = sym.operands[1]
-                end
-            end
+            # decode the string argument, which can be wrapped in casts (e.g. clang puts the
+            # string in the constant address space) and, with typed pointers, zero-index GEPs
+            sym = strip_pointer_casts(call.operands[1])
             if !isa(sym, LLVM.GlobalVariable)
                 @safe_error """Unrecognized format of __nvvm_reflect call:
                                $(string(call))
