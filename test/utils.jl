@@ -444,3 +444,11 @@ end
     @test GPUCompiler.backend_llvm_version(
         MetalCompilerTarget(; macos=v"15", metal=v"3.2", air=v"2.7")) === nothing
 end
+
+@testset "has_color" begin
+    @test !GPUCompiler.has_color(IOBuffer())
+    @test !GPUCompiler.has_color(IOContext(IOBuffer()))
+    @test !GPUCompiler.has_color(IOContext(IOBuffer(), :color => false))
+    @test GPUCompiler.has_color(IOContext(IOBuffer(), :color => true))
+    @test GPUCompiler.has_color(stderr) == get(stderr, :color, false)
+end
