@@ -18,19 +18,27 @@ export JuliaContext
 # JuliaContext helper below, which returns a local context on Julia 1.9, and the global
 # unique context on all other versions. Once we only support Julia 1.9, we'll deprecate
 # this helper to a regular `Context()` call.
+#
+# This is always a context of Julia's LLVM, even if another library is active, because Julia's
+# code generator emits into it. With the `llvmgpu` toolchain, the do-block form also activates
+# a context of libLLVMGPU, for the modules that move there.
 function JuliaContext(; opaque_pointers=nothing)
     # XXX: remove
-    ThreadSafeContext(; opaque_pointers)
+    ThreadSafeContext(; opaque_pointers, library=julia_library)
 end
 function JuliaContext(f; kwargs...)
-    ThreadSafeContext(; kwargs...) do ts_ctx
+    ThreadSafeContext(; library=julia_library, kwargs...) do ts_ctx
         # for now, also activate the underlying context
         # XXX: this is wrong; we can't expose the underlying LLVM context, but should
         #      instead always go through the callback in order to unlock it properly.
         #      rework this once we depend on Julia 1.9 or later.
         ctx = context(ts_ctx)
         context!(ctx) do
-            f(ctx)
+            TOOLCHAIN === :llvmgpu || return f(ctx)
+            # this activates the context, but Julia's LLVM remains the current library
+            @dispose gpu_ctx=Context(; library=llvmgpu_library()) begin
+                f(ctx)
+            end
         end
     end
 end
@@ -83,8 +91,10 @@ The default [`relocation_lowering`](@ref) strategy resolves Julia-value relocati
 
 The IR in the result (the `:llvm` module, or `meta.ir` and `meta.entry`) lives in the
 LLVM context of the enclosing [`JuliaContext`](@ref) block, and is freed with it. Use it,
-and dispose of it, within that block. The do-block form, `compile(f, target, job)`, takes
-care of both.
+and dispose of it, within that block. With the `llvmgpu` toolchain (see the README), the IR
+can belong to another LLVM library than Julia's, so only work with it inside
+`context!(context(ir)) do ... end`. Prefer the do-block form, `compile(f, target, job)`,
+which takes care of all of this.
 """
 function compile(target::Symbol, @nospecialize(job::CompilerJob))
     run_compile_hook(job)
@@ -115,10 +125,12 @@ function compile(f, target::Symbol, @nospecialize(job::CompilerJob))
     return JuliaContext() do _
         result, meta = compile(target, job)
         ir = target === :llvm ? result : meta.ir
-        try
-            f(result, meta)
-        finally
-            dispose(ir)
+        in_context(ir) do
+            try
+                f(result, meta)
+            finally
+                dispose(ir)
+            end
         end
     end
 end
@@ -139,6 +151,10 @@ function compile_unhooked(output::Symbol, @nospecialize(job::CompilerJob);
     if context(; throw_error=false) === nothing
         error("No active LLVM context. Use `JuliaContext()` do-block syntax to create one.")
     end
+    # e.g. when compiling while working with IR that the `llvmgpu` toolchain returned
+    if context().library !== julia_library
+        error("Julia code can only be compiled in a context of Julia's LLVM, not of LLVM library :$(context().library.name). Use `JuliaContext()` do-block syntax to create one.")
+    end
 
     @tracepoint "Validation" begin
         check_method(job)   # not optional
@@ -154,7 +170,7 @@ function compile_unhooked(output::Symbol, @nospecialize(job::CompilerJob);
 
     if output == :llvm
         if job.config.strip
-            @tracepoint "strip debug info" strip_debuginfo!(ir)
+            @tracepoint "strip debug info" in_context(strip_debuginfo!, ir, ir)
         end
 
         return ir, ir_meta
@@ -665,8 +681,12 @@ end
         end
     end
 
-    return finish_llvm!(job, ir, entry_fn, entrypoints, compiled, relocations,
-                        has_deferred_jobs, kernel_worlds, resolve_early, param_spill)
+    # continue in the LLVM library that optimizes the code (see `llvm_library`)
+    linked_ir = uses_llvmgpu(job) ?
+                (@tracepoint "move to libLLVMGPU" move_to_llvmgpu!(ir)) : ir
+    return in_context(finish_llvm!, linked_ir, job, linked_ir, entry_fn, entrypoints, compiled,
+                      relocations, has_deferred_jobs, kernel_worlds, resolve_early,
+                      param_spill)
 end
 
 # optimize the linked IR, finalize it for the target, validate it and collect relocations
@@ -805,15 +825,17 @@ emit_asm(@nospecialize(job::CompilerJob), ir::LLVM.Module,
 
 @locked function emit_asm(@nospecialize(job::CompilerJob), ir::LLVM.Module,
                           relocs::Relocations, format::LLVM.CodeGenFileType.T)
-    # NOTE: strip after validation to get better errors
-    if job.config.strip
-        @tracepoint "Debug info removal" strip_debuginfo!(ir)
-    end
+    code = in_context(ir) do
+        # NOTE: strip after validation to get better errors
+        if job.config.strip
+            @tracepoint "Debug info removal" strip_debuginfo!(ir)
+        end
 
-    @tracepoint "LLVM back-end" begin
-        @tracepoint "preparation" prepare_execution!(job, ir, relocs)
+        @tracepoint "LLVM back-end" begin
+            @tracepoint "preparation" prepare_execution!(job, ir, relocs)
 
-        code = @tracepoint "machine-code generation" mcgen(job, ir, format)
+            @tracepoint "machine-code generation" mcgen(job, ir, format)
+        end
     end
 
     return code, (;)
