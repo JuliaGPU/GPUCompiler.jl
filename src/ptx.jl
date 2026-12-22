@@ -1016,8 +1016,9 @@ function nvvm_reflect!(@nospecialize(job::CompilerJob), mod::LLVM.Module)
     changed = false
     @tracepoint "nvvmreflect" begin
 
-    # pull __CUDA_FTZ from the nvvm-reflect-ftz module flag (same source LLVM uses)
-    ftz_val = 0
+    # Only the top-level module carries `nvvm-reflect-ftz`. When preparing a library
+    # function on its own, use the same value `finish_module!` sets there.
+    ftz_val = Int(job.config.target.fastmath)
     if haskey(mod.flags, "nvvm-reflect-ftz")
         flag = mod.flags["nvvm-reflect-ftz"]
         if flag isa LLVM.ConstantAsMetadata

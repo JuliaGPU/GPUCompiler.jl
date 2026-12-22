@@ -92,11 +92,17 @@ provided_functions(lib::JuliaLibrary, names) =
     [method.llvm_name for method in lib.methods if method.llvm_name in names]
 
 # The CodeInstance tracks invalidation and can carry relocatable bitcode into a package
-# image. One specialization can have several export names.
+# image. One specialization can have several export names and both raw and legalized IR.
 struct LibraryFunctionKey
     name::String
     opaque_pointers::Bool
+    legalized::Bool
+    # `nothing` skips optimization, whereas level 0 still runs passes.
+    opt_level::Union{Nothing,Int}
 end
+# the key for IR in the active context
+LibraryFunctionKey(name::String, legalized::Bool, opt_level) =
+    LibraryFunctionKey(name, !supports_typed_pointers(context()), legalized, opt_level)
 mutable struct LibraryFunctionResults
     artifacts::Dict{LibraryFunctionKey,Tuple{Vector{UInt8},Relocations}}
     LibraryFunctionResults() =
@@ -104,14 +110,28 @@ mutable struct LibraryFunctionResults
 end
 const library_function_lock = ReentrantLock()
 
-# The bitcode of a module defining `method`, and its relocations, which should not be modified.
-# The code is not optimized, as it will be along with its caller.
-function library_function(@nospecialize(job::CompilerJob), method::DeviceLibraryMethod)
+# Early imports share the caller's optimization pipeline. Late imports need their own
+# optimized and legalized copy. Both results share the cache, so callers must leave
+# the returned bytes and relocation records untouched.
+function library_function(@nospecialize(job::CompilerJob), method::DeviceLibraryMethod;
+                          legalized::Bool)
     source = library_method_instance(job, method)
     lib_job = CompilerJob(source, runtime_config(job), job.world)
-    key = LibraryFunctionKey(method.llvm_name, !supports_typed_pointers(context()))
+
+    # Late imports can happen in libLLVMGPU, but Julia only generates code with its own LLVM.
+    bitcode, relocs = LLVM.library!(julia_library) do
+        cached_library_function(lib_job,
+                                LibraryFunctionKey(method.llvm_name, false, nothing)) do
+            compile_library_function(lib_job, method)
+        end
+    end
+    legalized || return bitcode, relocs
+
+    opt_level = job.config.optimize ? job.config.opt_level : nothing
+    key = LibraryFunctionKey(method.llvm_name, true, opt_level)
     cached_library_function(lib_job, key) do
-        compile_library_function(lib_job, method)
+        mod = parse(LLVM.Module, MemoryBuffer(bitcode))
+        legalize_library_function(lib_job, method, mod, copy(relocs), opt_level)
     end
 end
 
@@ -191,11 +211,24 @@ function compile_library_function(@nospecialize(job::CompilerJob), method::Devic
     return mod, meta.relocations
 end
 
+function legalize_library_function(@nospecialize(job::CompilerJob),
+                                   method::DeviceLibraryMethod, mod::LLVM.Module,
+                                   relocs::Relocations, opt_level)
+    prepare_device_ir!(job, mod)
+    opt_level === nothing || optimize_julia_ir!(job, mod, relocs; opt_level)
+    legalize_device_ir!(job, mod)
+    f = get(mod.functions, method.llvm_name, nothing)
+    (f === nothing || isdeclaration(f)) &&
+        error("Legalizing device-library function '$(method.name)' removed its definition")
+    prune_dead_relocations!(mod, relocs)
+    return mod, relocs
+end
+
 function import_functions!(@nospecialize(job::CompilerJob), mod::LLVM.Module,
-                           relocs::Relocations, lib::JuliaLibrary, names)
+                           relocs::Relocations, lib::JuliaLibrary, names; legalized::Bool)
     for method in lib.methods
         method.llvm_name in names || continue
-        bitcode, library_relocs = library_function(job, method)
+        bitcode, library_relocs = library_function(job, method; legalized)
         library = parse(LLVM.Module, MemoryBuffer(bitcode))
         check_library_abi(lib, mod, library, method.llvm_name)
         if method.always_inline
@@ -248,7 +281,7 @@ function bitcode_exports(bitcode::Vector{UInt8})
 end
 
 function import_functions!(@nospecialize(job::CompilerJob), mod::LLVM.Module,
-                           relocs::Relocations, lib::BitcodeLibrary, names)
+                           relocs::Relocations, lib::BitcodeLibrary, names; legalized::Bool)
     library = parse(LLVM.Module, MemoryBuffer(first(library_contents(lib))); lazy=true)
     foreach(name -> check_library_abi(lib, mod, library, name), names)
     if lib.always_inline
@@ -316,12 +349,10 @@ function undefined_symbols!(@nospecialize(job::CompilerJob), mod::LLVM.Module)
                           (!isempty(value.uses) || LLVM.name(value) in late))
 end
 
-# Import the definitions that `mod` needs from the job's device libraries.
-#
-# Only declarations are resolved. When `mod` already has a local function with the name of a
-# library function, LLVM's linker renames it and imports the library's.
+# Resolve declarations only. A local definition with the same name may be unrelated or
+# specialized for its existing callers. Let LLVM rename it and import a fresh definition.
 function link_device_libraries!(@nospecialize(job::CompilerJob), mod::LLVM.Module,
-                                relocs::Relocations)
+                                relocs::Relocations; legalized::Bool)
     libraries = all_device_libraries(job)
     imported = Set{String}()
     while true
@@ -330,7 +361,7 @@ function link_device_libraries!(@nospecialize(job::CompilerJob), mod::LLVM.Modul
         for lib in libraries
             names = provided_functions(lib, undefined)
             isempty(names) && continue
-            import_functions!(job, mod, relocs, lib, names)
+            import_functions!(job, mod, relocs, lib, names; legalized)
             union!(imported, names)
             # A new dependency may come from an earlier library.
             progress = true
@@ -338,4 +369,36 @@ function link_device_libraries!(@nospecialize(job::CompilerJob), mod::LLVM.Modul
         end
         progress || return
     end
+end
+
+# Return whether legalization pulled in definitions that need further optimization.
+function legalize_and_link!(@nospecialize(job::CompilerJob), mod::LLVM.Module,
+                            relocs::Relocations)
+    legalize_device_ir!(job, mod)
+
+    definitions() = Iterators.flatten((Iterators.filter(!isdeclaration, mod.functions),
+                                       Iterators.filter(!isdeclaration, mod.globals),
+                                       mod.aliases))
+    # Linking can rename local definitions, so compare by identity.
+    existing = Set(value.ref for value in definitions())
+    link_device_libraries!(job, mod, relocs; legalized=true)
+    imported = false
+    # Keep these visible until GC lowering finishes.
+    late = [rt.llvm_name for rt in late_runtime_functions(job, mod)]
+    for value in definitions()
+        value.ref in existing && continue
+        imported = true
+        LLVM.name(value) in late && continue
+        # Preserve exported globals just as in the early internalization pass.
+        value isa LLVM.GlobalVariable && value.linkage == LLVM.Linkage.External && continue
+        value.linkage == LLVM.Linkage.Private || (value.linkage = LLVM.Linkage.Internal)
+    end
+
+    if imported
+        # Late imports missed the caller's target preparation and CPU feature folding.
+        prepare_device_ir!(job, mod)
+        CPUFeatures(job)(mod)
+        lower_syncscopes!(job, mod)
+    end
+    return imported
 end

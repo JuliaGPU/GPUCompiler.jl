@@ -1112,12 +1112,46 @@ link_libraries!(@nospecialize(job::CompilerJob), mod::LLVM.Module) = return
 Set target attributes or fold queries about the target before optimization. For example,
 the PTX back-end folds libdevice's `__nvvm_reflect` calls and sets fast-math flags.
 
-This can run more than once on the same IR. Use `finish_linked_module!` for work that runs
-once, such as changing kernel arguments.
+GPUCompiler calls this on the whole module after linking and again if legalization imports
+more code. It must be safe to repeat. Use `finish_linked_module!` for work that runs once,
+such as changing kernel arguments.
+
+This hook also runs on individual Julia library functions before GPUCompiler optimizes and
+caches them for late import. Only use the job's target and compiler parameters to decide
+how to prepare the IR.
 """
 prepare_device_ir!(@nospecialize(job::CompilerJob), mod::LLVM.Module) = return
 
-@public prepare_device_ir!
+"""
+    legalize_device_ir!(job, mod)
+
+Rewrite operations the target can't select. GPUCompiler resolves any new calls against
+[`device_libraries`](@ref). For example, on NVPTX a back-end can replace scalar
+`llvm.sin.f32` calls with libdevice's `__nv_sinf`.
+
+    function GPUCompiler.legalize_device_ir!(job::MyJob, mod::LLVM.Module)
+        for f in mod.functions
+            GPUCompiler.lower_intrinsic_calls!(f) do builder, call, intrinsic
+                intrinsic == LLVM.Intrinsic("llvm.sin") || return nothing
+                call.value_type == LLVM.FloatType() || return nothing
+                GPUCompiler.call_declared!(builder, "__nv_sinf", call.value_type,
+                                           collect(call.arguments))
+            end
+        end
+    end
+
+This hook runs after optimization and before GC lowering. With `optimize=false` it runs
+directly on the linked module. Compiling a kernel with `libraries=false` skips this hook.
+
+GPUCompiler also runs this hook on each late import from a [`JuliaLibrary`](@ref), after
+optimizing it separately if requested. This lets you change signatures consistently, e.g.
+to pass `Float64` values as `i64`. Preserve function names and base target decisions only
+on the job's target and compiler parameters. Late imports from a [`BitcodeLibrary`](@ref)
+must already be legal.
+"""
+legalize_device_ir!(@nospecialize(job::CompilerJob), mod::LLVM.Module) = return
+
+@public prepare_device_ir!, legalize_device_ir!
 
 # finalization of the module, before deferred codegen and optimization
 finish_module!(@nospecialize(job::CompilerJob), mod::LLVM.Module, entry::LLVM.Function) =

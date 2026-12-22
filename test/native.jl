@@ -887,7 +887,7 @@ end
             job, _ = Native.create_job(identity, (Nothing,))
             job = CompilerJob(job.source, job.config, Base.get_world_counter())
             JuliaContext() do ctx
-                first(GPUCompiler.library_function(job, method))
+                first(GPUCompiler.library_function(job, method; legalized=false))
             end
         end
         old = cached_bitcode()
@@ -922,6 +922,47 @@ end
                 # otherwise Julia embeds addresses without tagging globals
                 @test used > 0
             end
+        end
+    end
+
+    @testset "custom pass pipelines" begin
+        # Reactant.jl and StaticRuntime.jl register GPUCompiler's passes themselves.
+        # Reactant.jl first links the entire runtime.
+        mod = @eval module $(gensym())
+            allocate(x) = Ref(x)
+        end
+        job, _ = Native.create_job(mod.allocate, (Int,); optimize=false, cleanup=false,
+                                   validate=false, libraries=false, jlruntime=false)
+        JuliaContext() do ctx
+            ir, meta = GPUCompiler.compile(:llvm, job)
+            relocations = meta.relocations
+            @test haskey(ir.functions, "julia.gc_alloc_obj")
+
+            runtime, runtime_relocations = GPUCompiler.load_runtime(job)
+            GPUCompiler.link_relocatable!(ir, relocations, runtime, runtime_relocations)
+            @test !isdeclaration(ir.functions["gpu_gc_pool_alloc"])
+
+            GPUCompiler.with_llvm_machine(job.config.target) do tm
+                @dispose pb=PassBuilder() begin
+                    register!(pb, GPUCompiler.GPULowerCPUFeaturesPass(job))
+                    register!(pb, GPUCompiler.GPULowerPTLSPass(job))
+                    register!(pb, GPUCompiler.GPULowerGCFramePass(job, relocations))
+                    register!(pb, GPUCompiler.GPUInternalizeRuntimePass(job))
+                    register!(pb, GPUCompiler.GPULinkLibrariesPass(job))
+                    register!(pb, GPUCompiler.GPUFinishRuntimeIntrinsicsPass(job))
+                    register!(pb, GPUCompiler.AddKernelStatePass(job))
+                    register!(pb, GPUCompiler.LowerKernelStatePass(job))
+                    register!(pb, GPUCompiler.CleanupKernelStatePass(job))
+                    register!(pb, GPUCompiler.IRCEWithCleanupPass(job))
+                    register!(pb, GPUCompiler.AnnotateThrowBranchesPass())
+                    add!(pb, ModulePassManager()) do mpm
+                        GPUCompiler.buildNewPMPipeline!(mpm, job, 2)
+                    end
+                    run!(pb, ir, tm)
+                end
+            end
+            @test isempty(ir.functions["julia.gc_alloc_obj"].uses)
+            @test !isempty(ir.functions["gpu_gc_pool_alloc"].uses)
         end
     end
 

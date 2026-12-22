@@ -41,9 +41,17 @@ GPUCompiler.device_libraries(job::MyJob) =
      GPUCompiler.BitcodeLibrary(:libdevice, "/path/to/libdevice.bc"))
 ```
 
-GPUCompiler imports the functions that a kernel uses before optimizing it, so that they are
-optimized together. If library code has to be processed before that, implement
-`prepare_device_ir!`. See the docstrings of these functions for details.
+GPUCompiler imports the definitions the kernel needs, follows their dependencies across
+libraries and optimizes the result together. Use `prepare_device_ir!` to set target
+attributes or fold queries such as libdevice's `__nvvm_reflect`.
+
+Some calls are best introduced after optimization. For example, LLVM can vectorize calls to
+`llvm.sin.f32`, but NVPTX can't select the resulting `llvm.sin.v4f32`. A back-end can use
+`legalize_device_ir!` to replace it with four calls to `__nv_sinf`. GPUCompiler then searches
+the same libraries for the new calls.
+
+Library selection must depend only on the job configuration. Changing a library doesn't
+invalidate kernels that already use it.
 
 ### Testing
 

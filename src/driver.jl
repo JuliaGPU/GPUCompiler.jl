@@ -608,7 +608,8 @@ end
     if job.config.toplevel && job.config.libraries
         @tracepoint "Library linking" begin
             @tracepoint "target libraries" link_libraries!(job, ir)
-            @tracepoint "device libraries" link_device_libraries!(job, ir, relocations)
+            @tracepoint "device libraries" link_device_libraries!(job, ir, relocations;
+                                                                  legalized=false)
         end
     end
 
@@ -702,6 +703,15 @@ function finish_llvm!(@nospecialize(job::CompilerJob), ir::LLVM.Module, entry_fn
                         end
                     end
                 end
+            else
+                job.config.libraries && legalize_and_link!(job, ir, relocations)
+                internalize_late_runtime_functions!(ir)
+            end
+
+            # Late imports may have added relocations since the first pass.
+            if resolve_early && !isempty(relocations)
+                prune_dead_relocations!(ir, relocations)
+                bake_relocations!(ir, relocations)
             end
 
             if job.config.cleanup

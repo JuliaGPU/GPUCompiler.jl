@@ -51,9 +51,31 @@ end
 
 function optimize!(@nospecialize(job::CompilerJob), mod::LLVM.Module,
                    relocs::Relocations; opt_level=2)
-    with_llvm_machine(job.config.target) do tm
-        tti = llvm_targetinfo(job.config.target)
+    optimize_julia_ir!(job, mod, relocs; opt_level)
 
+    # The optimizer can introduce new operations to legalize. Import their implementations
+    # while we can still lower any allocations they contain.
+    simplify_imports = job.config.libraries && legalize_and_link!(job, mod, relocs)
+
+    run_pipeline!(job, mod, relocs) do mpm
+        buildLoweringPipeline(mpm, job, opt_level; simplify_imports)
+    end
+    with_llvm_machine(job.config.target) do tm
+        optimize_module!(job, mod)
+        run!(DeadArgumentEliminationPass(), mod, tm)
+    end
+    return
+end
+
+# Late imports run the same optimization passes as the caller before legalization.
+optimize_julia_ir!(@nospecialize(job::CompilerJob), mod::LLVM.Module, relocs::Relocations;
+                   opt_level) =
+    run_pipeline!(mpm -> buildOptimizerPipeline(mpm, job, opt_level), job, mod, relocs)
+
+function run_pipeline!(build, @nospecialize(job::CompilerJob), mod::LLVM.Module,
+                       relocs::Relocations)
+    tti = llvm_targetinfo(job.config.target)
+    with_llvm_machine(job.config.target) do tm
         @dispose pb=PassBuilder() begin
             tti === nothing || LLVM.target_transform_info!(pb, tti)
 
@@ -74,18 +96,21 @@ function optimize!(@nospecialize(job::CompilerJob), mod::LLVM.Module,
             register!(pb, AnnotateThrowBranchesPass())
             register!(pb, GPULowerJuliaAddrspacesPass(job))
 
-            add!(pb, ModulePassManager()) do mpm
-                buildNewPMPipeline!(mpm, job, opt_level)
-            end
+            add!(build, pb, ModulePassManager())
             run!(pb, mod, tm)
         end
-        optimize_module!(job, mod)
-        run!(DeadArgumentEliminationPass(), mod, tm)
     end
     return
 end
 
+# Reactant.jl and StaticRuntime.jl call this from pass pipelines of their own, which don't
+# legalize device operations.
 function buildNewPMPipeline!(mpm, @nospecialize(job::CompilerJob), opt_level)
+    buildOptimizerPipeline(mpm, job, opt_level)
+    buildLoweringPipeline(mpm, job, opt_level)
+end
+
+function buildOptimizerPipeline(mpm, @nospecialize(job::CompilerJob), opt_level)
     buildEarlySimplificationPipeline(mpm, job, opt_level)
     add!(mpm, AlwaysInlinerPass())
     buildEarlyOptimizerPipeline(mpm, job, opt_level)
@@ -103,7 +128,21 @@ function buildNewPMPipeline!(mpm, @nospecialize(job::CompilerJob), opt_level)
             add!(fpm, WarnMissedTransformationsPass())
         end
     end
+end
+
+function buildLoweringPipeline(mpm, @nospecialize(job::CompilerJob), opt_level;
+                               simplify_imports::Bool=false)
     buildIntrinsicLoweringPipeline(mpm, job, opt_level)
+    # After inlining, the caller's arguments can simplify a late import further.
+    if simplify_imports && opt_level >= 1
+        add!(mpm, FunctionPassManager()) do fpm
+            add!(fpm, SROAPass())
+            add!(fpm, instcombine_pass(job))
+            add!(fpm, simplifycfg_pass(job, BasicSimplifyCFGOptions))
+            add!(fpm, opt_level >= 2 ? GVNPass() : EarlyCSEPass())
+            add!(fpm, DCEPass())
+        end
+    end
     buildCleanupPipeline(mpm, job, opt_level)
 end
 
@@ -606,11 +645,9 @@ function (self::CPUFeatures)(mod::LLVM.Module)
 end
 GPULowerCPUFeaturesPass(job) = ModulePass("GPULowerCPUFeatures", CPUFeatures(job))
 
-# GC lowering introduces calls to `gc_pool_alloc` during optimization, long after the runtime
-# library was linked and internalized. linking it again then would import fresh copies of
-# the runtime functions it calls, as the existing ones are internal (and possibly optimized
-# to a different ABI). instead, `link_device_libraries!` links it up front and preserves its external
-# linkage, so that its definition survives and its callable ABI remains intact, until
+# GC lowering calls `gc_pool_alloc` by name. `finalize_exception_sites!` also needs to
+# find every call to `exception_site` by name. Keep a single definition of each with a
+# stable ABI across both rounds of imports. `emit_llvm` leaves them external until
 # `GPUInternalizeRuntimePass` runs after GC lowering.
 function late_runtime_functions(@nospecialize(job::CompilerJob), mod::LLVM.Module)
     rts = DeviceLibraryMethod[]
@@ -618,6 +655,8 @@ function late_runtime_functions(@nospecialize(job::CompilerJob), mod::LLVM.Modul
        haskey(mod.functions, "julia.gc_alloc_obj")
         push!(rts, Runtime.get(:gc_pool_alloc))
     end
+    haskey(mod.functions, Runtime.get(:exception_site).llvm_name) &&
+        push!(rts, Runtime.get(:exception_site))
     return rts
 end
 
@@ -628,16 +667,22 @@ function declare_late_runtime_functions!(@nospecialize(job::CompilerJob), mod::L
     return
 end
 
+function internalize_late_runtime_functions!(mod::LLVM.Module)
+    changed = false
+    for name in (:gc_pool_alloc, :exception_site)
+        f = get(mod.functions, Runtime.get(name).llvm_name, nothing)
+        (f === nothing || isdeclaration(f) || f.linkage == LLVM.Linkage.Internal) && continue
+        f.linkage = LLVM.Linkage.Internal
+        changed = true
+    end
+    return changed
+end
+
 struct InternalizeRuntime
     job::CompilerJob
 end
-function (self::InternalizeRuntime)(mod::LLVM.Module)
-    self.job.config.toplevel || return false
-    f = get(mod.functions, Runtime.get(:gc_pool_alloc).llvm_name, nothing)
-    (f === nothing || isdeclaration(f) || f.linkage == LLVM.Linkage.Internal) && return false
-    f.linkage = LLVM.Linkage.Internal
-    return true
-end
+(self::InternalizeRuntime)(mod::LLVM.Module) =
+    self.job.config.toplevel && internalize_late_runtime_functions!(mod)
 GPUInternalizeRuntimePass(job) = ModulePass("GPUInternalizeRuntime", InternalizeRuntime(job))
 
 struct LinkLibraries

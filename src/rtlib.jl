@@ -106,7 +106,7 @@ end
     relocs = Relocations()
     for lib in (core_runtime_library(), runtime_library(runtime_module(job))),
         method in lib.methods
-        bitcode, f_relocs = library_function(job, method)
+        bitcode, f_relocs = library_function(job, method; legalized=false)
         link_relocatable!(mod, relocs, parse(LLVM.Module, MemoryBuffer(bitcode)), f_relocs)
     end
     return mod, relocs

@@ -32,6 +32,60 @@ const julia_library = GPUCompiler.JuliaLibrary(:test, (GPUCompiler.DeviceLibrary
              GPUCompiler.DeviceLibraryMethod(exported, Int32, (Int32,);
                                              llvm_name="test_alias")))
 
+# `legalize_device_ir!` replaces `llvm.exp.f32` with a call to `test_exp`
+exp_caller(value::Float32) = ccall("llvm.exp.f32", llvmcall, Float32, (Float32,), value)
+both_caller(value::Float32) =
+    ccall("extern test_exp", llvmcall, Float32, (Float32,), value) + exp_caller(value)
+library_exp(value::Float32) = value * 2f0 + 3f0
+# Query flush-to-zero the same way libdevice does.
+@eval ftz_exp(value::Float32) = Float32(Base.llvmcall($(("""
+    @ftz = private constant [11 x i8] c"__CUDA_FTZ\\00"
+    declare i32 @__nvvm_reflect(i8*)
+    define i32 @entry() alwaysinline {
+        %ftz = call i32 @__nvvm_reflect(i8* getelementptr ([11 x i8], [11 x i8]* @ftz, i32 0, i32 0))
+        ret i32 %ftz
+    }""", "entry")), Int32, Tuple{}))
+fma_exp(value::Float32) = fma(value, 2f0, 3f0)
+mutable struct Box
+    value::Float32
+end
+@noinline escape(box::Box) = (box.value += 1f0; box.value)
+allocating_exp(value::Float32) = escape(Box(value))
+function loop_exp(value::Float32)
+    for i in 1:4
+        value *= 3f0
+    end
+    return value
+end
+# Give an unrelated local function the name of the export or one of its callees.
+local_exp(name) = """
+    declare float @llvm.exp.f32(float)
+    define internal float @$name(float %value) noinline {
+        %result = fmul float %value, 5.0
+        ret float %result
+    }
+    define float @entry(float %value) {
+        %tmp = call float @$name(float %value)
+        %result = call float @llvm.exp.f32(float %tmp)
+        ret float %result
+    }"""
+@eval helper_caller(value::Float32) =
+    Base.llvmcall($((local_exp("helper"), "entry")), Float32, Tuple{Float32}, value)
+@eval shadowing_caller(value::Float32) =
+    Base.llvmcall($((local_exp("test_exp"), "entry")), Float32, Tuple{Float32}, value)
+# This form of `llvmcall` leaves instructions without debug locations.
+@eval unlocated_caller(value::Float32) =
+    Base.llvmcall($(("""
+        declare float @llvm.exp.f32(float)
+        define float @entry(float %value) alwaysinline {
+            %result = call float @llvm.exp.f32(float %value)
+            ret float %result
+        }""", "entry")), Float32, Tuple{Float32}, value)
+throwing_exp(value::Float32) = (value > 1f6 && throw(nothing); value * 2f0)
+throwing_caller(value::Float32) = (value < 0f0 && throw(nothing); exp_caller(value))
+exp_library(f; kwargs...) = GPUCompiler.JuliaLibrary(:exp,
+    [GPUCompiler.DeviceLibraryMethod(f, Float32, (Float32,); llvm_name="test_exp", kwargs...)])
+
 struct Params <: GPUCompiler.AbstractCompilerParams
     libraries::Tuple
     exception_sites::Bool
@@ -41,6 +95,18 @@ GPUCompiler.uses_exception_sites(job::CompilerJob{<:Any,Params}) =
     job.config.params.exception_sites
 GPUCompiler.device_libraries(job::CompilerJob{<:Any,Params}) =
     (job.config.params.libraries..., GPUCompiler.runtime_library(Runtime))
+function GPUCompiler.legalize_device_ir!(::CompilerJob{<:Any,Params}, mod::LLVM.Module)
+    exp = LLVM.Intrinsic("llvm.exp")
+    for fun in mod.functions
+        isdeclaration(fun) && continue
+        GPUCompiler.lower_intrinsic_calls!(fun) do builder, call, intrinsic
+            intrinsic == exp || return nothing
+            GPUCompiler.call_declared!(builder, "test_exp", LLVM.FloatType(),
+                                       collect(LLVM.Value, call.arguments))
+        end
+    end
+end
+
 function job(func, types; libs=(julia_library,), target=:native, exception_sites=false,
              fastmath=false, kwargs...)
     source = GPUCompiler.methodinstance(typeof(func), Base.to_tuple_type(types))
@@ -243,4 +309,128 @@ end
                    LibraryFixtures.ir(LibraryFixtures.caller; libs=(noinline,)))
     @test !occursin("@test_export",
                     LibraryFixtures.ir(LibraryFixtures.caller; libs=(inline,)))
+end
+
+@testset "late imports" begin
+    exp_library = LibraryFixtures.exp_library
+
+    # Legalization introduces the first reference to `test_exp`.
+    for always_inline in (false, true)
+        library = exp_library(LibraryFixtures.library_exp; always_inline)
+        text = LibraryFixtures.ir(LibraryFixtures.exp_caller, (Float32,); libs=(library,))
+        @test !occursin("llvm.exp", text)
+        @test !occursin("declare float @test_exp", text)
+        @test occursin("3.000000e+00", text)
+        @test occursin("call fastcc float @test_exp", text) == !always_inline
+    end
+    text = LibraryFixtures.ir(LibraryFixtures.exp_caller, (Float32,);
+                              libs=(exp_library(LibraryFixtures.library_exp),),
+                              optimize=false)
+    @test !occursin("llvm.exp", text)
+    @test occursin(r"define internal (fastcc )?float @test_exp", text)
+    @test occursin("3.000000e+00", text)
+
+    # Optimizing `loop_exp` separately should unroll its loop.
+    text = LibraryFixtures.ir(LibraryFixtures.exp_caller, (Float32,);
+                              libs=(exp_library(LibraryFixtures.loop_exp),))
+    @test occursin("fmul float", text)
+    @test !occursin("phi", text)
+
+    # The verifier needs a location for the new call even if the intrinsic had none.
+    unlocated = exp_library(LibraryFixtures.library_exp; always_inline=true)
+    @test !occursin("@test_exp", LibraryFixtures.ir(LibraryFixtures.unlocated_caller, (Float32,);
+                                                   libs=(unlocated,), debug_level=2))
+
+    # The same export can be called both directly and through a legalized intrinsic.
+    text = LibraryFixtures.ir(LibraryFixtures.both_caller, (Float32,);
+                              libs=(exp_library(LibraryFixtures.library_exp),))
+    @test !occursin("llvm.exp", text)
+    @test !occursin("declare float @test_exp", text)
+    @test !occursin("unreachable", text)
+    @test count("call fastcc float @test_exp", text) == 2
+
+    # An allocation in a late import still goes through GC lowering.
+    library = exp_library(LibraryFixtures.allocating_exp)
+    text = LibraryFixtures.ir(LibraryFixtures.exp_caller, (Float32,);
+                              libs=(library,), target=:ptx)
+    @test !occursin("@julia.", text)
+    @test occursin("gpu_gc_pool_alloc", text)
+
+    # Late imports need reflection, CPU feature folding and target sync scopes.
+    prepared = GPUCompiler.BitcodeLibrary(:prepared, LibraryFixtures.bitcode("""
+        @arch = private constant [12 x i8] c"__CUDA_ARCH\\00"
+        declare i32 @__nvvm_reflect(i8*)
+        define float @test_exp(float %value) {
+            %arch = call i32 @__nvvm_reflect(i8* getelementptr ([12 x i8], [12 x i8]* @arch, i32 0, i32 0))
+            %result = uitofp i32 %arch to float
+            ret float %result
+        }"""))
+    text = LibraryFixtures.ir(LibraryFixtures.exp_caller, (Float32,);
+                              libs=(prepared,), target=:ptx)
+    @test !occursin("__nvvm_reflect", text)
+    @test occursin("7.000000e+02", text)
+    for fastmath in (false, true)
+        text = LibraryFixtures.ir(LibraryFixtures.exp_caller, (Float32,);
+                                  libs=(exp_library(LibraryFixtures.ftz_exp),), target=:ptx,
+                                  fastmath)
+        @test occursin(fastmath ? "1.000000e+00" : "0.000000e+00", text)
+    end
+    text = LibraryFixtures.ir(LibraryFixtures.exp_caller, (Float32,);
+                              libs=(exp_library(LibraryFixtures.fma_exp),), target=:ptx)
+    @test !occursin("@julia.cpu", text)
+    fence = GPUCompiler.BitcodeLibrary(:fence, LibraryFixtures.bitcode("""
+        define float @test_exp(float %value) {
+            fence syncscope("workgroup") seq_cst
+            ret float %value
+        }"""))
+    text = LibraryFixtures.ir(LibraryFixtures.exp_caller, (Float32,);
+                              libs=(fence,), target=:ptx)
+    @test occursin("syncscope(\"block\")", text)
+
+    # An exported alias would require PTX 6.3.
+    if NVPTX_LLVM_Backend_jll.is_available()
+        aliased = GPUCompiler.BitcodeLibrary(:aliased, LibraryFixtures.bitcode("""
+            define float @implementation(float %value) { ret float %value }
+            @test_exp = alias float (float), float (float)* @implementation"""))
+        text = LibraryFixtures.asm(LibraryFixtures.exp_caller, (Float32,);
+                                   libs=(aliased,), target=:ptx)
+        @test !occursin(".alias", text)
+    end
+
+    # Both the local multiply and the library's addition must survive the name clash.
+    helper = GPUCompiler.BitcodeLibrary(:helper, LibraryFixtures.bitcode("""
+        define float @helper(float %value) noinline {
+            %result = fadd float %value, 7.0
+            ret float %result
+        }
+        define float @test_exp(float %value) {
+            %result = call float @helper(float %value)
+            ret float %result
+        }"""))
+    for caller in (LibraryFixtures.helper_caller, LibraryFixtures.shadowing_caller)
+        text = LibraryFixtures.ir(caller, (Float32,); libs=(helper,))
+        @test count(r"fmul float %\S+, 5\.0", text) == 1
+        @test count(r"fadd float %\S+, 7\.0", text) == 1
+    end
+
+    # Late imports can bring in fresh copies of runtime functions the kernel already uses.
+    library = exp_library(LibraryFixtures.throwing_exp)
+    text = LibraryFixtures.ir(LibraryFixtures.throwing_caller, (Float32,);
+                              libs=(library,), target=:ptx)
+    @test !occursin(r"declare [^@]*@gpu_", text)
+    @test !occursin(r"define (?!internal )[^@]*@gpu_", text)
+
+    # The kernel and its late import must report distinct throw sites.
+    JuliaContext() do ctx
+        job = LibraryFixtures.job(LibraryFixtures.throwing_caller, (Float32,);
+                                  libs=(library,), target=:ptx, exception_sites=true,
+                                  debug_level=2)
+        mod, meta = GPUCompiler.compile(:llvm, job)
+        text = string(mod)
+        @test !occursin("julia.gpu.exception_site_id", text)
+        @test count(r"define [^@]*@gpu_exception_site\d*\(", text) <= 1
+        @test length(meta.exception_sites) == 2
+        @test any(site -> first(site.frames).func == "throwing_exp", meta.exception_sites)
+        LLVM.dispose(mod)
+    end
 end
