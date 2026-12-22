@@ -3719,18 +3719,18 @@ end
 
     @test check(mod.kernel, 0)
 
-    # adding an overlay invalidates code that called the method it overrides (1.12+)
+    # adding an overlay invalidates code that called the method it overrides (1.14+)
     @eval mod Base.Experimental.@overlay method_table child() = 1
-    VERSION >= v"1.12-" && @test check(mod.kernel, 1)
+    VERSION >= v"1.14-" && @test check(mod.kernel, 1)
     @test check(mod.other_kernel, 1)
 
     # ... as does redefining it
     @eval mod Base.Experimental.@overlay method_table child() = 2
-    VERSION >= v"1.12-" && @test check(mod.kernel, 2)
+    VERSION >= v"1.14-" && @test check(mod.kernel, 2)
     @test check(mod.other_kernel, 2)
 end
 
-VERSION >= v"1.12-" && @testset "overrides invalidation" begin
+VERSION >= v"1.14-" && @testset "overrides invalidation" begin
     # a back-end that caches results with the code
     mod = @eval module $(gensym())
         Base.Experimental.@MethodTable(method_table)
@@ -3782,29 +3782,38 @@ VERSION >= v"1.12-" && @testset "overrides invalidation" begin
     @test occursin("ret i64 1", cached_llvm(mod.applicable_kernel; method_table=tables))
 end
 
-VERSION < v"1.12-" && @testset "overlay tables' backedges" begin
-    # every insertion scans a table's backedges, so they shouldn't grow with the amount of
-    # code compiled with the table (from 1.12 on, these edges are kept elsewhere)
+VERSION < v"1.14-" && @testset "overlay lookup backedges" begin
+    # every insertion scans the list of these backedges, so it shouldn't grow with the amount
+    # of code compiled (from 1.14 on, they are kept in a hash table)
     mod = @eval module $(gensym())
         Base.Experimental.@MethodTable(method_table)
         Base.Experimental.@MethodTable(other_method_table)
-        child(x) = x + 1
+        child(::Val{N}) where {N} = N
     end
     tables = (mod.method_table, mod.other_method_table)
-    backedges(mt) = isdefined(mt, :backedges) ? length(mt.backedges) : 0
+    # a list per method table, or from 1.12 on, a global one per type name
+    function backedges()
+        @static if VERSION >= v"1.12-"
+            list = @ccall jl_eqtable_get(Core.methodtable.backedges::Any,
+                                         typeof(mod.child).name::Any, nothing::Any)::Any
+            return list === nothing ? 0 : length(list)
+        else
+            return sum(mt -> isdefined(mt, :backedges) ? length(mt.backedges) : 0, tables)
+        end
+    end
     function compile(i)
-        kernel = @eval mod () -> child($i) * 2
+        kernel = @eval mod () -> child($(Val(i)))
         JuliaContext() do ctx
             GPUCompiler.compile(:llvm, Native.create_job(kernel, (); method_table=tables)[1])
         end
     end
 
     compile(1)
-    counts = map(backedges, tables)
+    count = backedges()
     for i in 2:4
         compile(i)
     end
-    @test map(backedges, tables) == counts
+    @test backedges() == count
 end
 
 @testset "shared method table" begin

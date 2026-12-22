@@ -507,10 +507,12 @@ end
 # tables, and adding an overlay later does not invalidate it (JuliaGPU/GPUCompiler.jl#207).
 # Record that dependency for every method lookup when inference finishes a function.
 #
-# Only from Julia 1.12 on. Before, Julia keeps these backedges in a list per method table,
-# which it scans linearly on every insertion. With one per call per table, the lists grow
-# with all code compiled with the table, making compilation quadratic. There, adding an
-# overlay does not invalidate code that called the method it overrides.
+# Only from Julia 1.14 on, which keeps these backedges in a hash table
+# (JuliaLang/julia#62733). Before, Julia keeps them in lists (one per type name on 1.12 and
+# 1.13, one per method table on older versions) which it scans linearly on every insertion.
+# With one backedge per call, the lists grow with all code compiled, making compilation
+# quadratic. There, adding an overlay does not invalidate code that called the method it
+# overrides.
 #
 # These dependencies are recorded by `record_overlay_lookup!` and
 # `add_overlay_dependencies!`. This is a stopgap. Either Julia tracks overlay lookups itself
@@ -546,6 +548,8 @@ function record_overlay_lookup!(edges::Vector{Any}, @nospecialize(sig), tables::
     push!(edges, sig, Core.methodtable)
     return
 end
+
+@static if VERSION >= v"1.14-"
 
 # record all overlay lookups in one pass over `edges`
 function add_overlay_dependencies!(edges::Vector{Any}, tables::Tuple)
@@ -594,6 +598,8 @@ function CC.finish!(interp::GPUInterpreter, caller::CC.InferenceState,
     end
     return @invoke CC.finish!(interp::CC.AbstractInterpreter, caller::CC.InferenceState,
                               validation_world::UInt, time_before::UInt64)
+end
+
 end
 
 else
