@@ -61,3 +61,59 @@
     ok || print(String(take!(output)))
     @test ok
 end
+
+@testset "extending Base's printing does not invalidate the compiler" begin
+    # Packages extend `show(::IO, ::Type)`, which should not invalidate the compiler just
+    # because it prints types in, e.g., error messages. That happens when those types are not
+    # known, so compile functions that use containers of values.
+    script = raw"""
+        using GPUCompiler, LLVM
+
+        const Values = Vector{LLVM.Value}
+        functions = [
+            "nvvm_reflect!" =>
+                ((jobs, mod) -> GPUCompiler.nvvm_reflect!(jobs[1], mod),
+                 (Vector{CompilerJob}, LLVM.Module)),
+            "check_allocation!" =>
+                ((builder, vals, relocs) ->
+                    GPUCompiler.check_allocation!(builder, vals[1], relocs),
+                 (LLVM.IRBuilder, Values, GPUCompiler.Relocations)),
+            "rewrite_state_uses!" =>
+                ((vals, ft, f) -> GPUCompiler.rewrite_state_uses!(vals[1], ft, f, ft),
+                 (Values, LLVM.FunctionType, LLVM.Function)),
+            "rewrite_input_uses!" =>
+                ((vals, n) -> GPUCompiler.rewrite_input_uses!(vals[1], vals[2], n),
+                 (Values, Int)),
+            "relocation_table_pointer" =>
+                ((jobs, builder, f) ->
+                    GPUCompiler.relocation_table_pointer(jobs[1], builder, f),
+                 (Vector{CompilerJob{MetalCompilerTarget}}, LLVM.IRBuilder, LLVM.Function)),
+            "unsupported_reflection" =>
+                ((f, jobs) -> GPUCompiler.unsupported_reflection(f, jobs[1]),
+                 (Symbol, Vector{Any})),
+        ]
+        function isvalid_code((f, types))
+            mi = only(Base.specializations(only(methods(f, types))))
+            isdefined(mi, :cache) || return false
+            code = mi.cache
+            while code.max_world != typemax(UInt)
+                isdefined(code, :next) || return false
+                code = code.next
+            end
+            return true
+        end
+        for (name, (f, types)) in functions
+            precompile(f, types) && isvalid_code((f, types)) || error("$name does not compile")
+        end
+
+        struct Foo end
+        Base.show(io::IO, ::Type{Foo}) = print(io, "Foo")
+
+        invalidated = [name for (name, f) in functions if !isvalid_code(f)]
+        isempty(invalidated) || println(stderr, "invalidated: ", join(invalidated, ", "))
+        exit(isempty(invalidated) ? 0 : 1)
+        """
+    cmd = `$(Base.julia_cmd()) --code-coverage=none --startup-file=no
+           --project=$(Base.active_project()) -e $script`
+    @test success(pipeline(cmd; stdout, stderr))
+end

@@ -245,7 +245,7 @@ function relocation_table_pointer(@nospecialize(job::CompilerJob{MetalCompilerTa
             findfirst(isequal(RELOCATION_TABLE_FIELD), fieldnames(state))
     field === nothing &&
         error("""Metal delivers relocations through the kernel state, so its type must have a
-                 `$(RELOCATION_TABLE_FIELD)::Core.LLVMPtr{UInt64, 1}` field; got $state.""")
+                 `$(RELOCATION_TABLE_FIELD)::Core.LLVMPtr{UInt64, 1}` field; got $(latest_string(state)).""")
 
     # The state arrives as the leading by-reference argument (`kernel_state_to_reference!`,
     # then `add_parameter_address_spaces!`), so it is available on entry and dominates every
