@@ -137,8 +137,7 @@ steps:
                 using Pkg
                 pr = ENV["BUILDKITE_PULL_REQUEST"] != "false" ||
                      startswith(ENV["BUILDKITE_BRANCH"], "ci/pr-")
-                # device/matrix expects an error where libLLVMGPU aborts the process
-                Pkg.test("oneAPI"; test_args=["!device/matrix"; pr ? ["!gpuarrays"] : String[]])'
+                Pkg.test("oneAPI"; test_args=pr ? ["!gpuarrays"] : String[])'
     agents:
       queue: "oneapi"
     if_changed:

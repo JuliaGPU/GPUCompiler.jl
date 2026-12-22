@@ -47,7 +47,8 @@ jobs:
           - {version: '1.13', os: 'ubuntu-24.04', llvm_args: '', coverage: 'true', toolchain: 'llvmgpu'}
           - {version: 'nightly', os: 'ubuntu-24.04', llvm_args: '', coverage: 'true', toolchain: 'llvmgpu'}
           - {version: '1.12', os: 'macOS-15', llvm_args: '', coverage: 'true', toolchain: 'llvmgpu'}
-          - {version: '1.12', os: 'windows-2025', llvm_args: '', coverage: 'true', toolchain: 'llvmgpu'}
+          # (with coverage, this one takes longer than the timeout)
+          - {version: '1.12', os: 'windows-2025', llvm_args: '', coverage: 'false', toolchain: 'llvmgpu'}
           - {version: '1.11', os: 'ubuntu-24.04-arm', llvm_args: '', coverage: 'true', toolchain: 'llvmgpu'}
           # code coverage recompiles the package instead of using its precompiled code,
           # which hides bugs in how that code interacts with methods back-ends define
