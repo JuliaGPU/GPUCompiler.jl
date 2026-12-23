@@ -1,0 +1,17 @@
+name = "KernelProgram"
+uuid = "1c8c4336-c46b-44be-81e1-f7d7379ca141"
+version = "0.1.0"
+
+[deps]
+Extra = "0ef12cb9-3251-4e7e-8542-76ccd79422a3"
+GPUCompiler = "61eb1bfa-7361-4325-ad38-22787b887f55"
+KernelLib = "0d443368-cdc6-431b-9db0-269d9b3d0788"
+TestBackends = "fe3cb9d3-5df0-45c1-8552-d67ec97c4b53"
+Values = "15f5f4bd-10bf-480f-b6b5-f6c37c1922c8"
+
+[sources]
+Extra = {path = "../Extra"}
+GPUCompiler = {path = "../../../.."}
+KernelLib = {path = "../KernelLib"}
+TestBackends = {path = "../TestBackends"}
+Values = {path = "../Values"}
