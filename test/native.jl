@@ -872,39 +872,33 @@ end
     end
 
     @testset "runtime cache invalidation" begin
-        # The assembled runtime cache must follow Julia's CodeInstance invalidation. Runtime
-        # functions are ordinary Julia methods and can be redefined during a session.
+        # The cached bitcode of a runtime function must follow the invalidation of its
+        # CodeInstance, as runtime functions can be redefined during a session.
         @eval Native.Runtime signal_exception() = nothing
-        job, _ = Native.create_job(identity, (Nothing,))
 
         func_job, _ = Native.create_job(identity, (Nothing,); entry_abi=:func, opt_level=3)
         rt_config = GPUCompiler.runtime_config(func_job)
         @test rt_config.entry_abi === :specfunc
         @test rt_config.opt_level == 0
 
-        JuliaContext() do ctx
-            empty!(GPUCompiler.runtime_libs)
-            GPUCompiler.load_runtime(job)
-
-            key = (GPUCompiler.runtime_config(job), !GPUCompiler.supports_typed_pointers(ctx))
-            old = GPUCompiler.runtime_libs[key]
-            @test GPUCompiler.runtime_library_valid(old, job)
-
-            # An unrelated world change must not invalidate an otherwise-current library.
-            Core.eval(Native.Runtime, :(runtime_cache_world_bump() = nothing))
-            same_job = CompilerJob(job.source, job.config, Base.get_world_counter())
-            @test GPUCompiler.runtime_library_valid(old, same_job)
-
-            @eval Native.Runtime signal_exception() = return
-            new_job, _ = Native.create_job(identity, (Nothing,))
-            new_job = CompilerJob(new_job.source, new_job.config, Base.get_world_counter())
-            @test !GPUCompiler.runtime_library_valid(old, new_job)
-
-            GPUCompiler.load_runtime(new_job)
-            new = GPUCompiler.runtime_libs[key]
-            @test new !== old
-            @test GPUCompiler.runtime_library_valid(new, new_job)
+        method = only(filter(m -> m.name === :signal_exception,
+                             GPUCompiler.runtime_library(Native.Runtime).methods))
+        function cached_bitcode()
+            job, _ = Native.create_job(identity, (Nothing,))
+            job = CompilerJob(job.source, job.config, Base.get_world_counter())
+            JuliaContext() do ctx
+                first(GPUCompiler.library_function(job, method; legalized=false))
+            end
         end
+        old = cached_bitcode()
+        @test cached_bitcode() === old
+
+        # An unrelated world change must not invalidate an otherwise-current function.
+        Core.eval(Native.Runtime, :(runtime_cache_world_bump() = nothing))
+        @test cached_bitcode() === old
+
+        @eval Native.Runtime signal_exception() = return
+        @test cached_bitcode() !== old
     end
 
     @testset "runtime relocations" begin
@@ -913,12 +907,7 @@ end
         # so the final kernel can resolve them in its own session.
         job, _ = Native.create_job(identity, (Nothing,))
         JuliaContext() do ctx
-            GPUCompiler.load_runtime(job)
-            key = (GPUCompiler.runtime_config(job),
-                   !GPUCompiler.supports_typed_pointers(ctx))
-            lib = Base.@lock GPUCompiler.runtime_libs_lock GPUCompiler.runtime_libs[key]
-            # NOTE: parse eagerly; a lazily-parsed module doesn't expose uses
-            rt = parse(LLVM.Module, lib.bytes)
+            rt, relocations = GPUCompiler.load_runtime(job)
             used = 0
             for gv in rt.globals
                 haskey(gv.metadata, "julia.constgv") || continue
@@ -926,13 +915,54 @@ end
                 used += 1
                 init = gv.initializer
                 @test init === nothing
-                rec = GPUCompiler.find_relocation(lib.relocations, gv.name)
+                rec = GPUCompiler.find_relocation(relocations, gv.name)
                 @test rec !== nothing && rec.kind === GPUCompiler.SlotSite
             end
             if GPUCompiler.supports_relocatable_ir()
                 # otherwise Julia embeds addresses without tagging globals
                 @test used > 0
             end
+        end
+    end
+
+    @testset "custom pass pipelines" begin
+        # Reactant.jl and StaticRuntime.jl register GPUCompiler's passes themselves.
+        # Reactant.jl first links the entire runtime.
+        mod = @eval module $(gensym())
+            allocate(x) = Ref(x)
+        end
+        job, _ = Native.create_job(mod.allocate, (Int,); optimize=false, cleanup=false,
+                                   validate=false, libraries=false, jlruntime=false)
+        JuliaContext() do ctx
+            ir, meta = GPUCompiler.compile(:llvm, job)
+            relocations = meta.relocations
+            @test haskey(ir.functions, "julia.gc_alloc_obj")
+
+            runtime, runtime_relocations = GPUCompiler.load_runtime(job)
+            GPUCompiler.link_relocatable!(ir, relocations, runtime, runtime_relocations)
+            @test !isdeclaration(ir.functions["gpu_gc_pool_alloc"])
+
+            GPUCompiler.with_llvm_machine(job.config.target) do tm
+                @dispose pb=PassBuilder() begin
+                    register!(pb, GPUCompiler.GPULowerCPUFeaturesPass(job))
+                    register!(pb, GPUCompiler.GPULowerPTLSPass(job))
+                    register!(pb, GPUCompiler.GPULowerGCFramePass(job, relocations))
+                    register!(pb, GPUCompiler.GPUInternalizeRuntimePass(job))
+                    register!(pb, GPUCompiler.GPULinkLibrariesPass(job))
+                    register!(pb, GPUCompiler.GPUFinishRuntimeIntrinsicsPass(job))
+                    register!(pb, GPUCompiler.AddKernelStatePass(job))
+                    register!(pb, GPUCompiler.LowerKernelStatePass(job))
+                    register!(pb, GPUCompiler.CleanupKernelStatePass(job))
+                    register!(pb, GPUCompiler.IRCEWithCleanupPass(job))
+                    register!(pb, GPUCompiler.AnnotateThrowBranchesPass())
+                    add!(pb, ModulePassManager()) do mpm
+                        GPUCompiler.buildNewPMPipeline!(mpm, job, 2)
+                    end
+                    run!(pb, ir, tm)
+                end
+            end
+            @test isempty(ir.functions["julia.gc_alloc_obj"].uses)
+            @test !isempty(ir.functions["gpu_gc_pool_alloc"].uses)
         end
     end
 
@@ -4089,15 +4119,16 @@ end
         kernel(x) = x
     end
 
-    method = GPUCompiler.Runtime.methods[:signal_exception]
+    method = only(filter(m -> m.name === :signal_exception,
+                         GPUCompiler.runtime_library(Native.Runtime).methods))
 
     job, _ = Native.create_job(mod.kernel, (Int,); method_table=mod.method_table)
-    mi = GPUCompiler.runtime_method_instance(job, method)
+    mi = GPUCompiler.library_method_instance(job, method)
     @test mi.def.module === mod
 
     # the global definition is used with the global method table
     job, _ = Native.create_job(mod.kernel, (Int,); method_table=GPUCompiler.GLOBAL_METHOD_TABLE)
-    mi = GPUCompiler.runtime_method_instance(job, method)
+    mi = GPUCompiler.library_method_instance(job, method)
     @test mi.def.module === Native.Runtime
 end
 

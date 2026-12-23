@@ -365,8 +365,8 @@ function finish_module!(@nospecialize(job::CompilerJob{PTXCompilerTarget}),
     return entry
 end
 
-function finish_linked_module!(@nospecialize(job::CompilerJob{PTXCompilerTarget}),
-                               mod::LLVM.Module)
+function prepare_device_ir!(@nospecialize(job::CompilerJob{PTXCompilerTarget}),
+                            mod::LLVM.Module)
     # fold `__nvvm_reflect` calls, now that libdevice has been linked. we do this
     # ourselves, and not from the in-process LLVM's NVVMReflectPass (scheduled by the
     # NVPTX TargetMachine's pipeline start callbacks since LLVM 17), because that pass
@@ -1016,8 +1016,9 @@ function nvvm_reflect!(@nospecialize(job::CompilerJob), mod::LLVM.Module)
     changed = false
     @tracepoint "nvvmreflect" begin
 
-    # pull __CUDA_FTZ from the nvvm-reflect-ftz module flag (same source LLVM uses)
-    ftz_val = 0
+    # Only the top-level module carries `nvvm-reflect-ftz`. When preparing a library
+    # function on its own, use the same value `finish_module!` sets there.
+    ftz_val = Int(job.config.target.fastmath)
     if haskey(mod.flags, "nvvm-reflect-ftz")
         flag = mod.flags["nvvm-reflect-ftz"]
         if flag isa LLVM.ConstantAsMetadata
