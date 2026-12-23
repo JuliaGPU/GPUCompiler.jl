@@ -95,6 +95,7 @@ include("driver.jl")
 
 # other reusable functionality
 include("execution.jl")
+include("prebuilt.jl")
 include("static_assert.jl")
 include("reflection.jl")
 
