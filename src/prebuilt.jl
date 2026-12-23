@@ -1,4 +1,24 @@
-# Kernels compiled ahead of time, while `juliac --trim` builds a program that has no compiler
+# kernels compiled ahead of time, for programs that `juliac --trim` builds without a compiler
+#
+# A back-end looks up every kernel that it launches with `prebuilt_kernel`, which returns
+# `nothing` in a session. While JuliaC builds a trimmed program, it calls `__collect_hook__`
+# with the code that it collected for the program, which then:
+#
+# 1. finds the calls of `prebuilt_kernel` in that code (`find_launches`);
+# 2. compiles their kernels with the back-end's `prebuilt_image` (`compile_kernels`). The
+#    build itself can't generate code, so that happens in a worker: a process that loads
+#    the program's packages;
+# 3. defines a method of `prebuilt_kernel` for each kernel, which returns its image, and
+#    has JuliaC collect the code again: with an image, a launch continues differently, and
+#    may launch more kernels;
+# 4. checks that the methods that each kernel calls are the same in the build as they were
+#    in the worker (`changed_method!`): the worker runs neither the program's script nor
+#    the hooks of other packages. Every round checks all kernels, as methods can change
+#    later.
+#
+# The problems of all kernels are collected, and fail the build with one error.
+
+## interface
 
 """
     prebuilt_kernel(ft::Type, tt::Type, opts::Type)
@@ -29,267 +49,450 @@ type of `opts`, which encodes every option that changes the code. It runs while 
 the program, possibly without a device, in a process that loads the packages that the
 program loaded, but not code from its script (in `Main`).
 
-The build fails if the methods that a kernel calls change once it is compiled, looked up
-through the method tables of a job like the one that compiled it. The packages must be
-unmodified from the start of the build: a package method that is evaluated again at the same
-place before the kernels are compiled isn't noticed.
+GPUCompiler has to be told which job compiles the kernel, to know which methods it calls.
+[`compile`](@ref) does that; a back-end that returns an image from a cache of its own has
+to report the job with [`run_compile_hook`](@ref), like when it looks up any kernel. The
+build fails if those methods change once the kernel is compiled, looked up through the
+method tables of a job like that one. Only methods are compared: a constant or global of a
+package that the program's script redefines isn't noticed. The packages must be unmodified
+from the start of the build: a package method that is evaluated again at the same place
+before the kernels are compiled isn't noticed.
 """
 function prebuilt_image end
 
 @public prebuilt_kernel, prebuilt_image
 
-const prebuilt_method = only(methods(prebuilt_kernel))
+# the method that is called for kernels without an image
+const prebuilt_fallback = only(methods(prebuilt_kernel))
 
-# the kernels of this build => (launch site, calls), and how many times JuliaC called the hook
-const prebuilt_kernels = Dict{Any,Any}()
-const prebuilt_rounds = Ref(0)
 
-# Called by JuliaC (on Julia 1.14+, when trimming) after collecting the program's code: adds
-# methods with the images of the kernels it launches, and asks JuliaC to collect again.
-function __collect_hook__(code)
-    round = prebuilt_rounds[] += 1
-    errors = String[]
-    for m in methods(prebuilt_kernel)
-        m === prebuilt_method ||
-            m.module === (@__MODULE__) && haskey(prebuilt_kernels, prebuilt_key(m.sig)) ||
-            push!(errors, "`$m` is a method of `prebuilt_kernel`, which only GPUCompiler adds")
-    end
-    requests, unresolved = prebuilt_requests(code.codeinfos)
-    report((ft, tt, opts), site, problem) =
-        push!(errors, "kernel `$(kernel_name(ft))` for arguments `$tt` with options " *
-                      "`$opts`$site\n    " * replace(problem, "\n" => "\n    "))
-    todo = Tuple{Any,Any,Any}[]
-    for (key, site) in requests
-        problem = if round == 4  # JuliaC doesn't collect again, so its launches are missed
-            "only found after 3 rounds of compiling kernels"
-        elseif !applicable(prebuilt_image, key[3], key[1], key[2])
-            "no back-end compiles kernels with these options; is it loaded?"
-        elseif !all(in_package, key)
-            "a kernel or argument type is defined in the program's script, not in a package"
-        end
-        problem === nothing ? push!(todo, key) : report(key, site, problem)
-    end
-    for (key, result) in zip(todo, isempty(todo) ? [] : compile_prebuilt_kernels(todo))
-        result isa String && report(key, requests[key], result)
-        result isa Tuple || continue
-        ft, tt, opts = key
-        @eval prebuilt_kernel(::Type{$ft}, ::Type{$tt}, ::Type{$opts}) = $(QuoteNode(result[1]))
-        prebuilt_kernels[key] = (requests[key], result[2])
-    end
-    # the calls of every kernel so far must still dispatch to the methods it was compiled with
-    for (key, (site, calls)) in prebuilt_kernels
-        checked = check_methods(methodinstance(key[1], key[2]), calls)
-        checked isa String || (prebuilt_kernels[key] = (site, checked); continue)
-        report(key, site, checked * "\nKernels can only call methods from packages, which " *
-                                    "must not change once the kernels are compiled.")
-    end
-    for site in unresolved  # which images may resolve, so only report them with other errors
-        isempty(requests) || !isempty(errors) || break
-        push!(errors, "a kernel launch with types that are only known when the program runs" *
-            "$site\n    Launch kernels with arguments whose types are known where they are " *
-            "launched, not from untyped containers, fields or globals.")
-    end
-    isempty(errors) || error("GPUCompiler could not compile the kernels of this program:\n" *
-                             join(map(e -> "  - " * e, errors), "\n"))
-    return !isempty(todo)
+## types
+
+# A kernel that the program launches: the arguments of a call of `prebuilt_kernel`.
+struct KernelRequest
+    ft::Type
+    tt::Type
+    opts::Type
 end
 
-# the calls of `prebuilt_kernel` in the collected code for kernels that weren't compiled yet,
-# with where they happen, and where those happen that aren't for concrete types
-function prebuilt_requests(codeinfos::Vector{Any})
-    requests, unresolved = Dict{Tuple{Any,Any,Any},Any}(), []
-    callers = IdDict{MethodInstance,Any}()  # where each is called first, for launch sites
+function Base.show(io::IO, request::KernelRequest)
+    ft = request.ft
+    name = if Base.issingletontype(ft) && ft.instance isa Function
+        "$(parentmodule(ft)).$(nameof(ft.instance))"
+    else
+        string(ft)
+    end
+    print(io, "kernel `", name, "` for arguments `", request.tt, "` with options `",
+          request.opts, "`")
+end
+
+# A method, as something that can be compared between processes. Its signature is printed
+# (with all names qualified), since Serialization doesn't preserve some signatures.
+struct MethodID
+    mod::Module
+    file::Symbol
+    line::Int32
+    sig::String
+end
+MethodID(m::Method) =
+    MethodID(m.module, m.file, m.line, sprint(show, m.sig; context=:module => nothing))
+
+# The methods that match the signature of a call in a kernel's code, for a compiler with
+# `config`. The worker records them as `MethodID`s. Once the build has found the same
+# methods, it replaces the lookup by one with its own `Method`s (see `changed_method!`).
+struct MethodLookup{M}
+    config::CompilerConfig
+    sig::Any
+    methods::Vector{M}
+end
+
+# What the worker returns for a kernel: its image and what its code depends on, or why it
+# couldn't be compiled.
+struct CompiledKernel
+    image::Any
+    lookups::Vector{MethodLookup{MethodID}}
+end
+struct CompileFailure
+    message::String
+end
+
+# A kernel that was compiled for the program: where it is launched, the method that returns
+# its image, and what its code depends on. The lookups come from the worker, and change to
+# ones with this process's methods when they are first checked.
+struct PrebuiltKernel
+    site::String
+    method::Method
+    lookups::Vector{MethodLookup}
+end
+
+const prebuilt_kernels = Dict{KernelRequest,PrebuiltKernel}()
+
+
+## the build
+
+# Called by JuliaC (on Julia 1.14+, when trimming) with the code it collected for the
+# program. Returns whether the code has to be collected again.
+function __collect_hook__(code)
+    problems = String[]
+    report(request, site, problem) =
+        push!(problems, "$request$site\n    " * replace(problem, "\n" => "\n    "))
+
+    # an image from anywhere else wouldn't be checked
+    ours = Set{Method}(kernel.method for kernel in values(prebuilt_kernels))
+    for m in methods(prebuilt_kernel)
+        if m !== prebuilt_fallback && m ∉ ours
+            push!(problems,
+                  "`$m` is a method of `prebuilt_kernel`, which only GPUCompiler adds")
+        end
+    end
+
+    # 1. the launches of kernels that have no image yet
+    requests, unresolved = find_launches(code.codeinfos)
+    compilable = KernelRequest[]
+    for (request, site) in requests
+        problem = unsupported(request)
+        if problem === nothing
+            push!(compilable, request)
+        else
+            report(request, site, problem)
+        end
+    end
+
+    # 2. and 3. their images
+    results = compile_kernels(compilable)
+    for (request, result) in zip(compilable, results)
+        site = requests[request]
+        if result isa CompiledKernel
+            method = define_prebuilt_kernel(request, result.image)
+            prebuilt_kernels[request] = PrebuiltKernel(site, method, result.lookups)
+        else
+            report(request, site, result.message)
+        end
+    end
+
+    # 4. the methods of all kernels so far
+    for (request, kernel) in prebuilt_kernels
+        change = changed_method!(request, kernel)
+        if change !== nothing
+            report(request, kernel.site, change * "\nKernels can only call methods from " *
+                   "packages, which must not change once the kernels are compiled.")
+        end
+    end
+
+    # The types of a launch can be unknown only because they depend on a kernel that has no
+    # image yet. So these launches only count once there is nothing left to compile, or when
+    # the build fails anyway.
+    if isempty(requests) || !isempty(problems)
+        for site in unresolved
+            push!(problems, "a kernel launch with types that are only known when the " *
+                  "program runs$site\n    Launch kernels with arguments whose types are " *
+                  "known where they are launched, not from untyped containers, fields or " *
+                  "globals.")
+        end
+    end
+
+    isempty(problems) ||
+        error("GPUCompiler could not compile the kernels of this program:\n" *
+              join("  - " .* problems, "\n"))
+    return !isempty(compilable)
+end
+
+# why a kernel can't be compiled while building the program, or `nothing`
+function unsupported(request::KernelRequest)
+    (; ft, tt, opts) = request
+    if !applicable(prebuilt_image, opts, ft, tt)
+        return "no back-end compiles kernels with these options; is it loaded?"
+    elseif !(from_packages(ft) && from_packages(tt) && from_packages(opts))
+        return "a kernel or argument type is defined in the program's script, not in a package"
+    end
+    return nothing
+end
+
+# whether the worker knows a type: it has the program's packages, but not its script
+function from_packages(@nospecialize(T))
+    T isa Union && return from_packages(T.a) && from_packages(T.b)
+    T isa UnionAll && return from_packages(Base.unwrap_unionall(T))
+    Base.isType(T) && return from_packages(type_parameter(T))
+    T isa DataType || return true
+    Base.moduleroot(parentmodule(T)) === Main && return false
+    return all(p -> from_packages(p isa Union{Type,TypeVar} ? p : typeof(p)), T.parameters)
+end
+
+# the `T` of a `Type{T}`, which isn't a `DataType` on Julia 1.14
+type_parameter(@nospecialize(T)) =
+    @static isdefined(Base, :type_parameter) ? Base.type_parameter(T) : T.parameters[1]
+
+# make `prebuilt_kernel` return an image, and return the method that does so
+function define_prebuilt_kernel(request::KernelRequest, image)
+    (; ft, tt, opts) = request
+    @eval prebuilt_kernel(::Type{$ft}, ::Type{$tt}, ::Type{$opts}) = $(QuoteNode(image))
+    return which(prebuilt_kernel, Tuple{Type{ft},Type{tt},Type{opts}})
+end
+
+
+## finding launches
+
+# a statement of the collected code: the code instance, its optimized code, and the index
+const Statement = Tuple{CodeInstance,CodeInfo,Int}
+
+# The launches in the collected code, which is a list of `CodeInstance`s that are each
+# followed by their optimized code: the kernels that have no image yet, and the launches
+# whose kernel isn't known. Both come with where they are, as text for the error.
+function find_launches(codeinfos::Vector{Any})
+    requests = Dict{KernelRequest,Statement}()
+    unresolved = Statement[]
+    callers = IdDict{MethodInstance,Statement}()  # the first call of each that is found
     for i in 1:length(codeinfos)-1
         ci, src = codeinfos[i], codeinfos[i+1]
         ci isa CodeInstance && src isa CodeInfo || continue
         for (pc, stmt) in enumerate(src.code)
-            if Meta.isexpr(stmt, :invoke)  # of a code instance, or a constant's method instance
-                mi = stmt.args[1] isa CodeInstance ? CC.get_ci_mi(stmt.args[1]) : stmt.args[1]
+            if Meta.isexpr(stmt, :invoke)
+                callee = stmt.args[1]
+                mi = callee isa CodeInstance ? CC.get_ci_mi(callee) : callee
                 mi isa MethodInstance || continue
-                get!(callers, mi, (ci, src, pc))
-                mi.def === prebuilt_method || continue
-                key = prebuilt_key(mi.specTypes)
-                key === nothing ? push!(unresolved, (ci, src, pc)) :
-                    haskey(prebuilt_kernels, key) || get!(requests, key, (ci, src, pc))
+                mi === CC.get_ci_mi(ci) || get!(callers, mi, (ci, src, pc))
+                mi.def === prebuilt_fallback || continue
+                request = requested_kernel(mi)
+                if request === nothing
+                    push!(unresolved, (ci, src, pc))
+                elseif !haskey(prebuilt_kernels, request)
+                    get!(requests, request, (ci, src, pc))
+                end
             elseif Meta.isexpr(stmt, :call) &&  # with dynamic dispatch
                    stmt.args[1] in (GlobalRef(@__MODULE__, :prebuilt_kernel), prebuilt_kernel)
                 push!(unresolved, (ci, src, pc))
             end
         end
     end
-    site(location) = join(map(enumerate(launch_site(callers, location...))) do (i, frame)
-        "\n      $(i == 1 ? "launched" : "called") from $frame"
-    end)
-    return Dict(key => site(loc) for (key, loc) in requests), unique!(map(site, unresolved))
+    site(statement) = launch_site(callers, statement)
+    return Dict{KernelRequest,String}(request => site(at) for (request, at) in requests),
+           unique!(map(site, unresolved))
 end
 
-# where a statement is, and where its caller is called (for a few levels), innermost first
-function launch_site(callers, ci::CodeInstance, src::CodeInfo, pc::Int, depth::Int=3)
-    mi = CC.get_ci_mi(ci)
-    frames = reverse(Base.IRShow.buildLineInfoNode(src.debuginfo, mi, pc))
-    site = isempty(frames) ? ["`$mi`"] : map(frames) do frame
-        def = frame.method isa MethodInstance ? frame.method.def : frame.method
-        "`$(def isa Method ? def.name : def)` at $(frame.file):$(frame.line)"
-    end
-    caller = get(callers, mi, nothing)
-    caller === nothing || depth == 1 ? site : [site; launch_site(callers, caller..., depth - 1)]
+# the kernel that a specialization of `prebuilt_kernel` looks up, or `nothing` if its types
+# aren't known well enough to compile it
+function requested_kernel(mi::MethodInstance)
+    sig = mi.specTypes
+    sig isa DataType && all(Base.isType, sig.parameters[2:end]) || return nothing
+    ft, tt, opts = map(type_parameter, sig.parameters[2:end])
+    ft isa Type && tt isa Type && opts isa Type && tt <: Tuple || return nothing
+    Base.isdispatchtuple(signature_type_by_tt(ft, tt)) || return nothing
+    return KernelRequest(ft, tt, opts)
 end
 
-# `(ft, tt, opts)` of a specialization of `prebuilt_kernel`, if its kernel can be compiled
-function prebuilt_key(@nospecialize(sig))
-    sig isa DataType && length(sig.parameters) == 4 && all(Base.isType, sig.parameters[2:4]) ||
-        return nothing
-    ft, tt, opts = map(type_parameter, sig.parameters[2:4])
-    ft isa Type && tt isa Type && opts isa Type && tt <: Tuple &&
-        Base.isdispatchtuple(signature_type_by_tt(ft, tt)) ? (ft, tt, opts) : nothing
-end
-type_parameter(@nospecialize(T)) =  # of `Type{T}`, which isn't a `DataType` on 1.14
-    @static isdefined(Base, :type_parameter) ? Base.type_parameter(T) : T.parameters[1]
-
-# whether a type is defined in packages (or Core and Base), which the compiling process has
-in_package(@nospecialize(T)) =
-    T isa Union ? in_package(T.a) && in_package(T.b) :
-    T isa UnionAll ? in_package(Base.unwrap_unionall(T)) :
-    Base.isType(T) ? in_package(type_parameter(T)) :
-    !(T isa DataType) || Base.moduleroot(parentmodule(T)) !== Main &&
-        all(p -> p isa TypeVar || in_package(p isa Type ? p : typeof(p)), T.parameters)
-
-kernel_name(@nospecialize(ft)) = Base.issingletontype(ft) && ft.instance isa Function ?
-    "$(parentmodule(ft)).$(nameof(ft.instance))" : string(ft)
-
-# Compile kernels in a new process (the build can't load the LLVM back-ends that are JLLs),
-# which loads the program's packages in the same order, so that it has the same methods.
-# Returns `(image, calls)` or an error for each, or `nothing` if another one crashed it.
-function compile_prebuilt_kernels(keys)
-    serialization = Base.PkgId(Base.UUID("9e88b42a-f829-5b0c-bbe9-9e923198166b"), "Serialization")
-    Serialization = Base.require(serialization)  # without `__init__`, so it isn't in the program
-    packages = filter(pkg -> pkg.uuid !== nothing, map(Base.PkgId, Base.loaded_modules_array()))
-    script = """
-        (; serialize, deserialize) = Base.require($(repr(serialization)))
-        input, status = open(ARGS[1]), ARGS[2]
-        append!(empty!(LOAD_PATH), deserialize(input))
-        append!(empty!(DEPOT_PATH), deserialize(input))
-        write(status, "loading the program's packages")  # extensions load with their triggers
-        foreach(pkg -> haskey(Base.loaded_modules, pkg) || Base.require(pkg), deserialize(input))
-        GPUCompiler = Base.loaded_modules[$(repr(Base.PkgId(@__MODULE__)))]
-        write(status, "reading the kernels")
-        results = map(enumerate(deserialize(input))) do (i, key)
-            write(status, "compiling kernel \$i")
-            GPUCompiler.compile_prebuilt(key...)
+# Where a statement of the collected code is: its line and those of the calls that it was
+# inlined into, then the same for a call of the function that it is in, and for a call of
+# that one's function. That names the program's function when the launch is in a function
+# of a back-end that isn't inlined.
+function launch_site(callers, statement::Statement)
+    lines = String[]
+    functions = MethodInstance[]
+    while length(functions) < 3
+        ci, src, pc = statement
+        mi = CC.get_ci_mi(ci)
+        mi in functions && break  # recursion
+        push!(functions, mi)
+        frames = Base.IRShow.buildLineInfoNode(src.debuginfo, mi, pc)
+        isempty(frames) && push!(lines, "`$mi`")
+        for frame in Iterators.reverse(frames)
+            def = frame.method isa MethodInstance ? frame.method.def : frame.method
+            name = def isa Method ? def.name : def
+            push!(lines, "`$name` at $(frame.file):$(frame.line)")
         end
-        write(status, "writing the images")
-        serialize(ARGS[3], results)
+        haskey(callers, mi) || break
+        statement = callers[mi]
+    end
+    return join("\n      $(i == 1 ? "launched" : "called") from $line"
+                for (i, line) in enumerate(lines))
+end
+
+
+## the worker
+
+# Serialization is only needed by builds, so it is only loaded there. That is possible in a
+# hook, as it has no `__init__` that would become part of the program.
+serialization() =
+    Base.require(Base.PkgId(Base.UUID("9e88b42a-f829-5b0c-bbe9-9e923198166b"), "Serialization"))
+serialize(io::IO, x) = Base.invokelatest(serialization().serialize, io, x)
+deserialize(io::IO) = Base.invokelatest(serialization().deserialize, io)
+
+# Compile kernels in a new process: the build can't, as the LLVM back-ends are JLLs, which a
+# hook can't load (they have an `__init__`). The process is given the load path, depot and
+# project of the build (with its preferences), and loads the packages that the build loaded,
+# so that it has the same methods.
+#
+# Returns a `CompiledKernel` or `CompileFailure` for each request, in their order. If the
+# process fails while it compiles a kernel, that is the failure of that kernel, and there
+# are no results for the ones after it.
+function compile_kernels(requests::Vector{KernelRequest})
+    results = Union{CompiledKernel,CompileFailure}[]
+    isempty(requests) && return results
+    packages = filter!(pkg -> pkg.uuid !== nothing,
+                       map(Base.PkgId, Base.loaded_modules_array()))
+    program = """
+        GPUCompiler = Base.require($(repr(Base.PkgId(@__MODULE__))))
+        GPUCompiler.prebuilt_worker(ARGS...)
         """
     mktempdir() do dir
-        input, status, output = joinpath.(dir, ("kernels", "status", "images"))
-        open(io -> foreach(x -> Base.invokelatest(Serialization.serialize, io, x),
-                           (LOAD_PATH, DEPOT_PATH, packages, keys)), input, "w")
+        input, output = joinpath(dir, "requests"), joinpath(dir, "results")
+        open(input, "w") do io
+            serialize(io, packages)
+            serialize(io, requests)
+        end
+
+        # `-C native`: the build runs with the program's CPU target, but the packages are
+        # compiled for this machine
         cmd = `$(Base.julia_cmd()) -C native --startup-file=no
-               --project=$(Base.active_project()) -e $script $input $status $output`
-        success(pipeline(cmd; stdout=stderr, stderr)) &&
-            return prebuilt_results(Base.invokelatest(Serialization.deserialize, output),
-                                    length(keys))
-        phase = isfile(status) ? read(status, String) : "starting"
-        i = tryparse(Int, replace(phase, "compiling kernel " => ""))  # or all of them
-        problem = "the process that compiles kernels failed while " *
-                  (i === nothing ? phase : "compiling this kernel") * "; see its output above"
-        return [i in (nothing, j) ? problem : nothing for j in eachindex(keys)]
+               --project=$(Base.active_project()) -e $program $input $output`
+        pathsep = Sys.iswindows() ? ';' : ':'
+        cmd = addenv(cmd, "JULIA_LOAD_PATH" => join(LOAD_PATH, pathsep),
+                          "JULIA_DEPOT_PATH" => join(DEPOT_PATH, pathsep))
+        succeeded = success(pipeline(cmd; stdout=stderr, stderr))
+
+        for i in eachindex(requests)
+            file = joinpath(output, string(i))
+            isfile(file) || break
+            push!(results, open(deserialize, file))
+        end
+        if !succeeded
+            failed = "GPUCompiler: the process that compiles the program's kernels failed"
+            isdir(output) || error("$failed before it compiled any; see its output above")
+            length(results) == length(requests) &&
+                error("$failed after it compiled them; see its output above")
+            push!(results, CompileFailure("the process that compiles kernels failed while " *
+                                          "it compiled this kernel; see its output above"))
+        end
+        return results
     end
 end
 
-prebuilt_results(results, n) = results isa Vector && length(results) == n ? results :
-    fill("the process that compiles kernels returned " *
-         "$(results isa Vector ? length(results) : "no") results for $n kernels", n)
+# What the process that `compile_kernels` starts does. It makes the directory `output` when
+# it starts on the kernels, and a file there for each result when it has it: `1`, `2`, and
+# so on. A file gets its name once it is written, so a result is there as a whole or not at
+# all, and the build knows how far a process got that failed.
+function prebuilt_worker(input, output)
+    requests = open(input) do io
+        foreach(Base.require, deserialize(io))  # extensions load with their triggers
+        deserialize(io)
+    end
+    mkdir(output)
+    for (i, request) in enumerate(requests)
+        result = Base.invokelatest(compile_kernel, request)  # in the world of the packages
+        unfinished = joinpath(output, "unfinished")
+        open(io -> serialize(io, result), unfinished, "w")
+        mv(unfinished, joinpath(output, string(i)))
+    end
+    return
+end
 
-# compile a kernel, in the process that `compile_prebuilt_kernels` starts
-function compile_prebuilt(@nospecialize(ft), @nospecialize(tt), @nospecialize(opts))
+# compile a kernel like when it is launched, and find out what its code depends on
+function compile_kernel(request::KernelRequest)
+    (; ft, tt, opts) = request
     try
-        image = prebuilt_image(opts, ft, tt)
-        image === nothing && return "the back-end returned no image"
-        calls = kernel_calls(methodinstance(ft, tt))
-        return calls isa String ? calls : (image, calls)
+        jobs = CompilerJob[]
+        image = with_compile_hook(job -> job isa CompilerJob && push!(jobs, job)) do
+            prebuilt_image(opts, ft, tt)
+        end
+        image === nothing && error("the back-end returned no image")
+        sig = signature_type_by_tt(ft, tt)
+        any(job -> job.source.specTypes == sig, jobs) ||
+            error("the back-end didn't compile the kernel with GPUCompiler")
+        return CompiledKernel(image, mapreduce(method_lookups, vcat, unique!(jobs)))
     catch err
-        return "compilation failed:\n" * sprint(showerror, err)
+        return CompileFailure("compilation failed:\n" * sprint(showerror, err))
     end
 end
 
-# `[owner => calls]` for each compiler that compiled a kernel (one, unless this process
-# compiled it for several), or an error: the signatures of the calls that the compiler's code
-# for the kernel (or for a kernel it launches from the device) depends on, with the methods
-# that the compiler finds for them. The calls come from the edges of that code, which include
-# inlined and constant-folded calls.
-function kernel_calls(mi::MethodInstance)
-    owners = unique!(Any[ci.owner for ci in code_instances(mi) if ci.owner !== nothing])
-    isempty(owners) && return "the back-end didn't compile the kernel with GPUCompiler"
-    calls = Any[kernel_calls(mi, owner) for owner in owners]
-    i = findfirst(c -> c isa String, calls)
-    return i === nothing ? calls : calls[i]
+
+## the methods that a kernel was compiled with
+
+# An image is only right if the calls in the kernel's code dispatch to the same methods in
+# the program as in the worker that compiled it. So the worker records which methods its
+# compiler found for each call, and the build looks them up again.
+
+function matching_methods(@nospecialize(job::CompilerJob), @nospecialize(sig))
+    result = CC.findall(sig, method_table_view(job))
+    result === nothing && return Method[]
+    return Method[match.method for match in result.matches]
 end
-function kernel_calls(mi::MethodInstance, owner)
-    view = method_view(owner, mi)
-    view isa String && return view
-    sigs, seen, todo = Any[], IdSet{Any}(), Any[mi]
+
+# what the code of a job depends on, in the worker
+function method_lookups(@nospecialize(job::CompilerJob))
+    return map(call_signatures(job)) do (caller, sig)
+        MethodLookup(caller.config, sig, map(MethodID, matching_methods(caller, sig)))
+    end
+end
+
+# The signatures of the calls that the code of a job depends on, each with the job whose
+# compiler resolved it. Julia keeps them as the edges of the code, also for calls that were
+# inlined or folded. A kernel that is launched from the device is compiled by a job of its
+# own, and isn't an edge (see `deferred_codegen_request`).
+function call_signatures(@nospecialize(root::CompilerJob))
+    calls = Pair{CompilerJob,Any}[]
+    seen = Base.IdSet{CodeInstance}()
+    todo = Tuple{CompilerJob,CodeInstance}[(root, compiled_code(root))]
     while !isempty(todo)
-        x = pop!(todo)
-        x in seen ? continue : push!(seen, x)
-        if x isa MethodInstance
-            push!(sigs, x.specTypes)
-            foreach(ci -> ci.owner === owner && append!(todo, ci.edges), code_instances(x))
-            x.def === deferred_codegen_request_method || continue
-            child = methodinstance(map(T -> T.parameters[1], x.specTypes.parameters[2:3])...,
-                                   view)  # like `deferred_job`
-            any(ci -> ci.owner === owner, code_instances(child)) ||
-                return "its code for the kernel `$child`, which it launches, wasn't found"
-            push!(todo, child)
-        elseif x isa CodeInstance
-            push!(todo, CC.get_ci_mi(x))
-        elseif x isa Type
-            push!(sigs, x)
+        job, ci = pop!(todo)
+        ci in seen && continue
+        push!(seen, ci)
+
+        mi = CC.get_ci_mi(ci)
+        push!(calls, job => mi.specTypes)
+        for edge in ci.edges
+            if edge isa CodeInstance
+                push!(todo, (job, edge))
+            elseif edge isa MethodInstance
+                # the compiler had no code for this callee when it compiled the caller,
+                # which hasn't been seen to happen. If there still is none, what the
+                # callee calls isn't known, and the kernel fails.
+                push!(calls, job => edge.specTypes)
+                push!(todo, (job, compiled_code(CompilerJob(job; source=edge))))
+            elseif edge isa Type
+                push!(calls, job => edge)
+            end
+        end
+
+        if mi.def === deferred_codegen_request_method
+            _, ft, tt = Base.unwrap_unionall(mi.specTypes).parameters
+            child = deferred_job((ft.parameters[1], tt.parameters[1]), job)
+            child = nest_deferred_job(child, job)
+            push!(todo, (child, compiled_code(child)))
         end
     end
-    return owner => [sig => map(method_id, matching_methods(sig, view)) for sig in unique!(sigs)]
-end
-function code_instances(mi::MethodInstance)
-    cis, ci = CodeInstance[], isdefined(mi, :cache) ? mi.cache : nothing
-    while ci !== nothing
-        push!(cis, ci)
-        ci = isdefined(ci, :next) ? ci.next : nothing
-    end
-    return cis
+    return unique!(calls)
 end
 
-# The view through which a compiler looked methods up: that of a job like the one that
-# compiled the code (back-ends define `method_tables` for their job types), or an error.
-owner_job(owner::GPUCompilerCacheToken, mi) = CompilerJob(mi, CompilerConfig(owner.target,
-    owner.params; owner.always_inline), Base.get_world_counter())
-method_view(owner, mi) = owner isa GPUCompilerCacheToken ?
-    method_table_view(owner_job(owner, mi)) :
-    "its code is owned by `$(typeof(owner))`, which isn't GPUCompiler's, so the methods it " *
-    "was compiled with can't be looked up"
-function matching_methods(@nospecialize(sig), view)
-    result = CC.findall(sig, view)
-    return result === nothing ? Method[] : Method[match.method for match in result.matches]
+function compiled_code(@nospecialize(job::CompilerJob))
+    ci = job_code_instance(job)
+    ci === nothing && error("the code that was compiled for `$(job.source)` wasn't found")
+    return ci
 end
-# a method, in a way that compares across processes (Serialization changes some signatures)
-method_id(m::Method) =
-    (m.module, m.file, m.line, sprint(show, m.sig; context=:module => nothing))
 
-# the calls of a kernel with the build's own methods for each, if they dispatch to the same
-# methods as when the kernel was compiled (or as when they were checked last), or what changed
-function check_methods(mi::MethodInstance, calls)
-    checked = Any[]
-    for (owner, owner_calls) in calls
-        view, now_calls = method_view(owner, mi), Pair{Any,Vector{Method}}[]
-        for (sig, compiled) in owner_calls
-            now = matching_methods(sig, view)
-            i = findfirst(m -> !any(c -> c isa Method ? c === m : c == method_id(m), compiled),
-                          now)
-            i === nothing || return "was compiled without `$(now[i])`"
-            length(now) == length(compiled) ||
-                return "was compiled with methods for `$sig` that the program doesn't have"
-            push!(now_calls, sig => now)
+# Whether the calls in a kernel's code dispatch to other methods than those it was compiled
+# with: returns what changed, or `nothing`. The methods are first compared with what the
+# worker found, and then replaced by the ones of this process, so that from then on a method
+# that is evaluated again at the same place is noticed too.
+function changed_method!(request::KernelRequest, kernel::PrebuiltKernel)
+    world = Base.get_world_counter()
+    jobs = Dict{CompilerConfig,CompilerJob}()
+    for (i, lookup) in enumerate(kernel.lookups)
+        (; config, sig) = lookup
+        # a job like the one that compiled the kernel, as back-ends define their method
+        # tables for jobs
+        job = get!(jobs, config) do
+            source = methodinstance(request.ft, request.tt, method_table_view(config, world))
+            CompilerJob(source, config, world)
         end
-        push!(checked, owner => now_calls)
+        now = matching_methods(job, sig)
+        added = findfirst(m -> method_key(lookup, m) ∉ lookup.methods, now)
+        added === nothing || return "was compiled without `$(now[added])`"
+        length(now) == length(lookup.methods) ||
+            return "was compiled with methods for `$sig` that the program doesn't have"
+        kernel.lookups[i] = MethodLookup(config, sig, now)
     end
-    return checked
+    return nothing
 end
+
+# a method of this process, as what a lookup holds
+method_key(::MethodLookup{MethodID}, m::Method) = MethodID(m)
+method_key(::MethodLookup{Method}, m::Method) = m

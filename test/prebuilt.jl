@@ -1,169 +1,178 @@
-# kernels compiled while building a trimmed program (see test/trim/kernels for builds).
-# Linux only for now, like the builds: the process that compiles kernels is only tested there.
+# Kernels compiled while building a trimmed program. This calls the hook that JuliaC calls,
+# with the code of functions that launch kernels from the packages in test/trim/kernels
+# (which `run.jl` there builds programs with), so the kernels are compiled in a real worker
+# process. Linux only for now, like the builds.
+@static if VERSION >= v"1.12" && Sys.islinux()
+
+push!(LOAD_PATH, joinpath(@__DIR__, "trim", "kernels"))
+using TestBackends: TestBackends, PTXOptions, NativeOptions, launch
+using Values, BadLaunch
+
+# Functions that launch kernels, like a program's. Only the kernels and their argument types
+# have to come from packages, which the one that `script_launch` launches doesn't.
+native_launch() = launch(NativeOptions, Values.const_kernel, Int[0])
+script_kernel(p) = return
+script_launch() = launch(PTXOptions{70}, script_kernel, Int[0])
+
+# what JuliaC collects for a function: its code instance, followed by its optimized code
+function collected(f, types...)
+    @assert precompile(f, types)
+    mi = GPUCompiler.methodinstance(typeof(f), Tuple{types...})
+    return Any[mi.cache, only(code_typed(f, types; debuginfo=:source)).first]
+end
+
+# one round of a build of a program that consists of these functions
+build(fs...) = GPUCompiler.__collect_hook__((; codeinfos=mapreduce(f -> collected(f...), vcat,
+                                                                   fs; init=Any[])))
+function build_error(fs...)
+    try
+        build(fs...)
+    catch err
+        return sprint(showerror, err)
+    end
+    error("the build should have failed")
+end
+
+function forget_build()
+    for kernel in values(GPUCompiler.prebuilt_kernels)
+        Base.delete_method(kernel.method)
+    end
+    empty!(GPUCompiler.prebuilt_kernels)
+end
+
+image(f, tt, opts) = GPUCompiler.prebuilt_kernel(typeof(f), tt, opts)
+
 @testset "prebuilt kernels" begin
-    mod = @eval module $(gensym())
-        using ..GPUCompiler
-        kernel(x) = return
-        struct Unhandled end
-        lookup(f::F, x) where {F} = GPUCompiler.prebuilt_kernel(F, Tuple{typeof(x)}, Unhandled)
-        const signatures = (Tuple{Int}, Tuple{Float64})
-        dynamic(i) = GPUCompiler.prebuilt_kernel(typeof(kernel), signatures[i], Unhandled)
+    # what a session compiles, which the build has to reproduce
+    values_image = Values.values_image()
+    launcher_image = Values.launcher_image()
+    native_image = native_launch()
+    @test image(Values.value_kernel, Tuple{Ptr{Int}}, PTXOptions{70}) === nothing
+    @test TestBackends.last_setup[] == ""
+
+    @testset "a program without launches" begin
+        @test build() == false
     end
 
-    # without a trimmed build, there are no images
-    @test mod.lookup(mod.kernel, 1) === nothing
-    @test mod.dynamic(1) === nothing
+    @testset "kernels are compiled, then launches find them" begin
+        program = ((Values.values_image,), (Values.ext_image,), (Values.launcher_image,),
+                   (native_launch,))
+        @test build(program...) == true
+        @test image(Values.value_kernel, Tuple{Ptr{Int}}, PTXOptions{70}) == values_image
+        @test image(Values.const_kernel, Tuple{Ptr{Int}}, NativeOptions) == native_image
+        # a kernel that launches another one from the device, which has an overlay
+        @test image(Values.launcher_kernel, Tuple{Ptr{Int}}, PTXOptions{70}) == launcher_image
+        @test occursin("child_entry", launcher_image.code)
 
-    # the build looks for calls in the code that JuliaC collects: code instances and their
-    # optimized code, which keeps the calls although their result is known
-    function collected(f, types)
-        f(map(T -> T === Int ? 1 : T.instance, types)...)
-        mi = GPUCompiler.methodinstance(typeof(f), Tuple{types...})
-        src = only(code_typed(f, types; debuginfo=:source)).first
-        return Any[mi.cache, src]
+        # with its image, the native back-end launches another kernel
+        @test image(TestBackends.setup_kernel, Tuple{}, NativeOptions) === nothing
+        @test build(program...) == true
+        @test image(TestBackends.setup_kernel, Tuple{}, NativeOptions) !== nothing
+        @test build(program...) == false
+
+        @test Values.values_image() == values_image
+        @test native_launch() == native_image
+        @test TestBackends.last_setup[] != ""
     end
 
-    @static if VERSION >= v"1.12" && Sys.islinux()
-        requests, unresolved = GPUCompiler.prebuilt_requests(
-            collected(mod.lookup, (typeof(mod.kernel), Int)))
-        key = (typeof(mod.kernel), Tuple{Int}, mod.Unhandled)
-        @test collect(keys(requests)) == [key]
-        @test occursin("launched from `lookup` at $(@__FILE__)", requests[key])
-        @test isempty(unresolved)
+    @testset "methods that change after kernels are compiled" begin
+        # a method that is evaluated again at the same place
+        m = only(methods(Values.value))
+        Core.eval(Values, Expr(:(=), :(value(x)),
+                               Expr(:block, LineNumberNode(Int(m.line), m.file), 2)))
+        err = build_error()
+        @test occursin("kernel `Values.value_kernel` for arguments `Tuple{Ptr{Int64}}` " *
+                       "with options `$(PTXOptions{70})`", err)
+        @test occursin("launched from `kernel` at", err)
+        @test occursin("called from `values_image` at", err)
+        @test occursin("was compiled without `value(x) @ Values", err)
+        @test occursin("Kernels can only call methods from packages", err)
+        @test !occursin("launcher_kernel", err)
 
-        requests, unresolved = GPUCompiler.prebuilt_requests(collected(mod.dynamic, (Int,)))
-        @test isempty(requests)
-        @test only(unresolved) == "\n      launched from `dynamic` at $(@__FILE__):10"
+        # a method that the overlay of a kernel launched from the device calls
+        @eval Values.helper(::Int) = 2
+        err = build_error()
+        @test occursin("kernel `Values.launcher_kernel`", err)
+        @test occursin("was compiled without `helper(::Int64) @", err)
 
-        # requests that no back-end handles, and launches that can't be resolved, fail
-        code = (; codeinfos=[collected(mod.lookup, (typeof(mod.kernel), Int));
-                             collected(mod.dynamic, (Int,))])
-        err = try
-            GPUCompiler.__collect_hook__(code)
-            nothing
-        catch err
-            sprint(showerror, err)
-        end
-        @test occursin("for arguments `Tuple{Int64}` with options `$(mod.Unhandled)`", err)
-        @test occursin("no back-end compiles kernels with these options", err)
+        # a method that is gone
+        Base.delete_method(only(methods(Values.ext_value)))
+        err = build_error()
+        @test occursin("kernel `Values.ext_kernel`", err)
+        @test occursin("was compiled with methods for `Tuple{typeof(Values.ext_value), " *
+                       "Int64}` that the program doesn't have", err)
+    end
+    forget_build()
+
+    @testset "methods that the worker doesn't have" begin
+        @eval Base.Experimental.@overlay GPUCompiler.SHARED_METHOD_TABLE Values.ext_value(x::Int) = 2
+        err = build_error((Values.ext_image,), (Values.launcher_image,), (BadLaunch.failing,))
+        @test occursin("kernel `Values.ext_kernel`", err)
+        @test occursin("was compiled without `ext_value(x::Int64) @", err)
+        # the method that the previous tests added
+        @test occursin("kernel `Values.launcher_kernel`", err)
+        @test occursin("was compiled without `helper(::Int64) @", err)
+        # and a kernel that can't be compiled
+        @test occursin("kernel `BadLaunch.returns_value`", err)
+        @test occursin("compilation failed:", err)
+        @test occursin("kernel returns a value of type `Int64`", err)
+    end
+    forget_build()
+
+    @testset "launches that can't be compiled" begin
+        err = build_error((BadLaunch.unresolved, Cint), (BadLaunch.launch_any, Cint),
+                          (BadLaunch.unhandled,), (script_launch,))
         @test occursin("a kernel launch with types that are only known when the program runs",
                        err)
-        @test occursin("Launch kernels with arguments whose types are known", err)
-
-        # nothing to do without launches
-        @test GPUCompiler.__collect_hook__((; codeinfos=Any[])) == false
-
-        # only GPUCompiler adds methods to `prebuilt_kernel`
-        @eval mod GPUCompiler.prebuilt_kernel(
-            ::Type{typeof(kernel)}, ::Type{Tuple{}}, ::Type{Unhandled}) = 1
-        err = try
-            GPUCompiler.__collect_hook__((; codeinfos=Any[]))
-            nothing
-        catch err
-            sprint(showerror, err)
-        end
-        Base.delete_method(which(GPUCompiler.prebuilt_kernel,
-            Tuple{Type{typeof(mod.kernel)}, Type{Tuple{}}, Type{mod.Unhandled}}))
-        @test occursin("is a method of `prebuilt_kernel`, which only GPUCompiler adds", err)
-
-        # the calls that a kernel's code depends on (also inlined ones, and those of a kernel
-        # it launches from the device) must still dispatch to the same methods when the
-        # program is built, looked up like the kernel's compiler does
-        calls_mod = @eval module $(gensym())
-            using ..GPUCompiler
-            import Base.Experimental: @overlay
-            launch(f) = GPUCompiler.deferred_codegen(Val(typeof(f)), Val(Tuple{Ptr{Int}}))
-            value(x) = 1
-            @inline inlined(x) = value(x) + 1
-            kernel(p) = (unsafe_store!(p, inlined(1)); return)
-            child(p) = (unsafe_store!(p, value(2)); return)
-            parent(p) = (unsafe_store!(Ptr{Ptr{Cvoid}}(p), launch(child)); return)
-            # a child whose function has an overlay for the compiler, which calls `helper`
-            helper(x) = 1
-            entry(p) = (unsafe_store!(p, 0); return)
-            @overlay $(Native).test_method_table entry(p::Ptr{Int}) =
-                (unsafe_store!(p, helper(1)); return)
-            launcher(p) = (unsafe_store!(Ptr{Ptr{Cvoid}}(p), launch(entry)); return)
-            replaced(x) = 1
-            replaced_kernel(p) = (unsafe_store!(p, replaced(1)); return)
-            overlaid(x) = 1
-            overlaid_kernel(p) = (unsafe_store!(p, overlaid(1)); return)
-            # compiled with two method tables, so by two compilers
-            Base.Experimental.@MethodTable(other_table)
-            mixed(x) = 1
-            @overlay other_table mixed(x::Int) = 2
-            mixed_kernel(p) = (unsafe_store!(p, mixed(1)); return)
-            # a back-end that only defines its method tables for jobs, like real ones do
-            struct JobParams <: AbstractCompilerParams end
-            Base.Experimental.@MethodTable(job_table)
-            GPUCompiler.method_tables(@nospecialize(job::CompilerJob{<:Any,JobParams})) = (job_table,)
-            @overlay job_table value(x::Float64) = 3
-        end
-        mi_of(f) = GPUCompiler.methodinstance(typeof(f), Tuple{Ptr{Int}})
-        calls_of(f; kw...) = (Native.code_llvm(devnull, f, Tuple{Ptr{Int}}; kw...);
-                              GPUCompiler.kernel_calls(mi_of(f)))
-        check(f, calls) = GPUCompiler.check_methods(mi_of(f), calls)
-        calls_to(calls, f, T) = any(((owner, calls),) -> any(call -> call.first ==
-                                    Tuple{typeof(f), T}, calls), calls)
-        calls = calls_of(calls_mod.kernel)
-        @test calls_to(calls, calls_mod.value, Int)
-        @test calls_to(calls_of(calls_mod.parent), calls_mod.value, Int)
-        @test check(calls_mod.kernel, calls) isa Vector
-        @eval calls_mod value(::Int) = 2
-        @test startswith(check(calls_mod.kernel, calls), "was compiled without `value(::")
-        @test GPUCompiler.kernel_calls(GPUCompiler.methodinstance(
-            typeof(calls_mod.value), Tuple{Float64})) isa String  # no GPU compiler's code
-
-        # a child kernel is looked up like the compiler did, here finding its overlay
-        calls = calls_of(calls_mod.launcher)
-        @test calls_to(calls, calls_mod.helper, Int)
-        @eval calls_mod helper(::Int) = 2
-        @test startswith(check(calls_mod.launcher, calls), "was compiled without `helper(::")
-
-        # once checked, the build's own methods: one evaluated again at the same place
-        checked = check(calls_mod.replaced_kernel, calls_of(calls_mod.replaced_kernel))
-        m = only(methods(calls_mod.replaced))
-        Core.eval(calls_mod, Expr(:(=), :(replaced(x)),
-                                  Expr(:block, LineNumberNode(Int(m.line), m.file), 2)))
-        @test GPUCompiler.method_id(only(methods(calls_mod.replaced))) == GPUCompiler.method_id(m)
-        @test startswith(check(calls_mod.replaced_kernel, checked),
-                         "was compiled without `replaced(x)")
-
-        # an overlay method in a table of the kernel's compiler
-        calls = calls_of(calls_mod.overlaid_kernel)
-        @eval calls_mod Base.Experimental.@overlay $(Native).test_method_table overlaid(x::Int) = 2
-        @test occursin("was compiled without `overlaid(x::Int64)",
-                       check(calls_mod.overlaid_kernel, calls))
-
-        # the code of each compiler is looked up through that compiler's method tables
-        Native.code_llvm(devnull, calls_mod.mixed_kernel, Tuple{Ptr{Int}};
-                         method_table=calls_mod.other_table)
-        calls = calls_of(calls_mod.mixed_kernel)
-        @test calls isa Vector && length(calls) == 2
-        @test check(calls_mod.mixed_kernel, calls) isa Vector
-        @eval calls_mod @overlay other_table mixed(x::Int) = 3
-        @test startswith(check(calls_mod.mixed_kernel, calls), "was compiled without `mixed(x::")
-
-        # the tables of a job like the compiler's (also its inlining), and only for
-        # GPUCompiler's compilers
-        token = GPUCompiler.GPUCompilerCacheToken(NativeCompilerTarget(), calls_mod.JobParams(),
-                                                  true)
-        @test GPUCompiler.owner_job(token, mi_of(calls_mod.kernel)).config.always_inline
-        view = GPUCompiler.method_view(token, mi_of(calls_mod.kernel))
-        @test only(GPUCompiler.matching_methods(Tuple{typeof(calls_mod.value), Float64},
-                                                view)).sig == Tuple{typeof(calls_mod.value), Float64}
-        @test occursin("isn't GPUCompiler's",
-                       GPUCompiler.method_view(:other, mi_of(calls_mod.kernel)))
-
-        # the compiling process must return one result per kernel
-        @test GPUCompiler.prebuilt_results(Any[("image", Any[])], 2) ==
-              fill("the process that compiles kernels returned 1 results for 2 kernels", 2)
-
-        # a compiling process that fails outside of a kernel tells in which phase
-        result = redirect_stderr(devnull) do
-            GPUCompiler.compile_prebuilt_kernels([(typeof(mod.kernel), Tuple{}, mod.Unhandled)])
-        end
-        @test only(result) == "the process that compiles kernels failed while reading the " *
-                              "kernels; see its output above"
+        # the launch isn't inlined into the function of the program, which is its caller
+        @test occursin("called from `launch_any` at", err)
+        @test occursin("called from `unresolved` at", err)
+        @test occursin("kernel `BadLaunch.store` for arguments `Tuple{Ptr{Int64}, Int64}` " *
+                       "with options `BadLaunch.UnknownOptions`", err)
+        @test occursin("no back-end compiles kernels with these options", err)
+        @test occursin("script_kernel` for arguments", err)
+        @test occursin("is defined in the program's script, not in a package", err)
+        @test isempty(GPUCompiler.prebuilt_kernels)
     end
+
+    @testset "a compiler that crashes" begin
+        # whichever kernel is compiled first, only the one that crashes is to blame
+        err = redirect_stderr(devnull) do
+            build_error((BadLaunch.dying_image,), (native_launch,))
+        end
+        @test occursin("kernel `BadLaunch.store` for arguments `Tuple{Ptr{Int64}, Int64}` " *
+                       "with options `BadLaunch.DyingOptions`", err)
+        @test occursin("the process that compiles kernels failed while it compiled this " *
+                       "kernel", err)
+        @test !occursin("const_kernel", err)
+
+        # a process that fails without a kernel to blame: before the first one (it can't
+        # read a kernel from the script), and after the last one
+        compile(f, opts) = redirect_stderr(devnull) do
+            GPUCompiler.compile_kernels(
+                [GPUCompiler.KernelRequest(typeof(f), Tuple{Ptr{Int},Int}, opts)])
+        end
+        @test_throws "failed before it compiled any" compile(script_kernel, PTXOptions{70})
+        @test_throws "failed after it compiled them" compile(BadLaunch.store,
+                                                             BadLaunch.DyingLaterOptions)
+    end
+    forget_build()
+
+    @testset "methods of `prebuilt_kernel` that aren't GPUCompiler's" begin
+        @eval GPUCompiler.prebuilt_kernel(::Type{typeof(Values.box_kernel)}, ::Type{Tuple{}},
+                                          ::Type{NativeOptions}) = 1
+        foreign = which(GPUCompiler.prebuilt_kernel,
+            Tuple{Type{typeof(Values.box_kernel)}, Type{Tuple{}}, Type{NativeOptions}})
+        err = try
+            build_error()
+        finally
+            Base.delete_method(foreign)
+        end
+        @test occursin("is a method of `prebuilt_kernel`, which only GPUCompiler adds", err)
+        @test build() == false
+    end
+end
+
+pop!(LOAD_PATH)
+
 end

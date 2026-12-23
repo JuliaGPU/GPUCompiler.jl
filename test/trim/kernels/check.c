@@ -1,4 +1,4 @@
-// Checks the kernel images that the KernelLib library returns:
+// Checks the kernel images that the KernelProgram library returns:
 //   check <library> <reference directory> <expected setup entry, or "">
 // Every image must contain its entry point and match the one compiled in a session. With
 // prebuilt kernels (an expected setup entry), closures of the same type share one image.

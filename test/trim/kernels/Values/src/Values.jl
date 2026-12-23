@@ -26,7 +26,7 @@ end
 box_kernel(p, b) = (unsafe_store!(p, Box{Int}(b.x).x); return)
 
 # a kernel that launches another one from the device, whose function this package overrides
-# for device code; the override calls `helper`, which `BadLaunch/child.jl` changes
+# for device code; the override calls `helper`, which `BadLaunch/script.jl` changes
 using GPUCompiler: SHARED_METHOD_TABLE, deferred_codegen
 helper(x) = 666
 child_entry(p) = (unsafe_store!(p, 0); return)

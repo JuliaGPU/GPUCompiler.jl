@@ -87,19 +87,15 @@ bad_build("BadLaunch", "libbad",
     "kernel returns a value of type `Int64`", "called from `failing` at")
 bad_build("BadLaunch/script.jl", "badscript",
     "kernel `Values.value_kernel` for arguments `Tuple{Ptr{Int64}}`",
-    "was compiled without `value(::Int64) @ Main", "script.jl:5";
+    "was compiled without `value(::Int64) @ Main", "script.jl:7",
+    "kernel `Values.ext_kernel` for arguments `Tuple{Ptr{Int64}}`",
+    "was compiled without `ext_value(x::Int64) @ Main", "script.jl:8",
+    "kernel `Values.launcher_kernel` for arguments `Tuple{Ptr{Int64}}`",
+    "was compiled without `helper(::Int64) @ Main", "script.jl:9";
     project=["--project", here("BadLaunch")])
 bad_build("BadLaunch/crash.jl", "crash",
     "kernel `BadLaunch.store` for arguments `Tuple{Ptr{Int64}, Int64}` with options `BadLaunch.DyingOptions`",
-    "the process that compiles kernels failed while compiling this kernel";
-    project=["--project", here("BadLaunch")])
-bad_build("BadLaunch/overlay.jl", "overlay",
-    "kernel `Values.value_kernel` for arguments `Tuple{Ptr{Int64}}`",
-    "was compiled without `value(x::Int64) @ Main", "overlay.jl:5";
-    project=["--project", here("BadLaunch")])
-bad_build("BadLaunch/child.jl", "child",
-    "kernel `Values.launcher_kernel` for arguments `Tuple{Ptr{Int64}}`",
-    "was compiled without `helper(::Int64) @ Main", "child.jl:6";
+    "the process that compiles kernels failed while it compiled this kernel";
     project=["--project", here("BadLaunch")])
 bad_build("LateHook", "liblate",
     "kernel `Values.value_kernel` for arguments `Tuple{Ptr{Int64}}`",
