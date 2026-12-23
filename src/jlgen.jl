@@ -414,6 +414,26 @@ CC.verbose_stmt_info(interp::GPUInterpreter) = false
 end
 CC.method_table(interp::GPUInterpreter) = interp.method_table_view
 
+# Julia 1.13 also compiles much of inference for an interpreter of unknown type. There, the
+# result of `findall(sig, method_table(interp))` is inferred as `Any`, so that code depends on
+# unrelated methods, like `show(::IO, ::Type)`. Since JuliaLang/julia#64702, invalidating it
+# also invalidates the inference code that we precompile, as they are part of the same cycle.
+# Work around this by hiding the functions that perform these lookups from inference, until
+# JuliaLang/julia#65996 is released. Not needed on Julia 1.14, where `typeinf` knows the type
+# of the interpreter (JuliaLang/julia#63634).
+@static if v"1.13.5" <= VERSION < v"1.14-"
+    CC.find_simple_method_matches(interp::GPUInterpreter, @nospecialize(atype),
+                                  max_methods::Int) =
+        Base.inferencebarrier(invoke)(CC.find_simple_method_matches,
+            Tuple{CC.AbstractInterpreter,Any,Int}, interp, atype, max_methods
+        )::Union{CC.FailedMethodMatch,CC.MethodMatches}
+    CC.find_union_split_method_matches(interp::GPUInterpreter, argtypes::Vector{Any},
+                                       max_methods::Int) =
+        Base.inferencebarrier(invoke)(CC.find_union_split_method_matches,
+            Tuple{CC.AbstractInterpreter,Vector{Any},Int}, interp, argtypes, max_methods
+        )::Union{CC.FailedMethodMatch,CC.UnionSplitMethodMatches}
+end
+
 # `Base.struct_subpadding`, which `reinterpret` branches on, is `:foldable`, but unresolved
 # calls in its body taint it as possibly reaching an overlay (JuliaLang/julia#49518). It
 # then isn't concretely evaluated for the device, and `reinterpret` of a tuple compiles to

@@ -61,3 +61,33 @@
     ok || print(String(take!(output)))
     @test ok
 end
+
+# (older versions of Julia don't cache this code, or invalidate it for other reasons)
+VERSION >= v"1.13" && @testset "extending `show` does not invalidate inference" begin
+    # Packages extend `show(::IO, ::Type)`. That should not invalidate the code that infers
+    # device code, which takes seconds to compile again.
+    script = """
+        using GPUCompiler
+        # the code that is still valid
+        function valid_code(method)
+            codes = Core.CodeInstance[]
+            for mi in Base.specializations(method)
+                code = isdefined(mi, :cache) ? mi.cache : nothing
+                while code !== nothing
+                    code.max_world == typemax(UInt) && push!(codes, code)
+                    code = isdefined(code, :next) ? code.next : nothing
+                end
+            end
+            return codes
+        end
+        codes = valid_code(only(methods(GPUCompiler.drive_inference!)))
+        isempty(codes) && error("inference is not precompiled")
+
+        struct Foo end
+        Base.show(io::IO, ::Type{Foo}) = print(io, "Foo")
+        exit(all(code -> code.max_world == typemax(UInt), codes) ? 0 : 1)
+        """
+    cmd = `$(Base.julia_cmd()) --code-coverage=none --pkgimages=yes --startup-file=no
+           --project=$(Base.active_project()) -e $script`
+    @test success(pipeline(cmd; stdout, stderr))
+end
