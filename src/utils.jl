@@ -113,10 +113,13 @@ function external_compile(backend::ExternalBackend, input::Vector{UInt8}, option
     message = Ref{Cstring}(C_NULL)
     compile = api(backend, "Compile")
     handler = @cfunction(external_diagnostic, Cvoid, (Cint, Cstring, Ptr{Cvoid}))
+    # code generation can take seconds, so don't hold up collections on other threads. the
+    # diagnostics handler must not switch tasks, as the GC state is that of the thread.
     status = GC.@preserve diagnostics begin
-        @ccall $compile(input::Ptr{UInt8}, length(input)::Csize_t, options::Ptr{Cvoid},
-                        handler::Ptr{Cvoid}, pointer_from_objref(diagnostics)::Ptr{Cvoid},
-                        buffer::Ptr{Ptr{Cvoid}}, message::Ptr{Cstring})::Cint
+        @gcsafe_ccall $compile(input::Ptr{UInt8}, length(input)::Csize_t,
+                               options::Ptr{Cvoid}, handler::Ptr{Cvoid},
+                               pointer_from_objref(diagnostics)::Ptr{Cvoid},
+                               buffer::Ptr{Ptr{Cvoid}}, message::Ptr{Cstring})::Cint
     end
     external_result(backend, status, what, message[], diagnostics, input; warn)
     return take_buffer(backend, buffer[])
