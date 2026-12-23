@@ -54,6 +54,47 @@ Back-ends are named `cuda`, `amdgpu`, `metal`, `oneapi` and `opencl` (all lowerc
 their target: `ptx` for CUDA.jl, `gcn` for AMDGPU.jl, and `spirv` for both oneAPI.jl and
 OpenCL.jl.
 
+Each back-end is also tested with the `llvmgpu` toolchain (see below). Use `llvmgpu` as the
+name of a back-end to select or skip only those tests, e.g., `[only llvmgpu]`.
+
+
+## LLVM toolchain
+
+By default, GPUCompiler optimizes code with the LLVM that ships with Julia. The experimental
+`llvmgpu` toolchain uses libLLVMGPU instead, a newer LLVM that is the same on every version
+of Julia. Select it with a preference, and restart Julia:
+
+```julia
+using Preferences, GPUCompiler
+set_preferences!(GPUCompiler, "toolchain" => "llvmgpu")
+```
+
+Julia still generates IR with its own LLVM. Once a PTX, GCN, SPIR-V, Metal or BPF module is
+linked, it moves to libLLVMGPU, which optimizes it using
+[JuliaIR.jl](https://github.com/JuliaCompilers/JuliaIR.jl)'s ports of Julia's passes and
+generates machine code. libNVVM, the Khronos SPIR-V translator and Metal still generate their
+own code, from the IR that libLLVMGPU optimized. Code for other targets, like the host, stays
+with Julia's LLVM. A target defined in another package can move too, by defining
+`GPUCompiler.llvm_library(::MyTarget) = GPUCompiler.toolchain_library()`.
+
+IR can only be used with the LLVM library it belongs to, by activating its context. The
+do-block form of `compile` does so for either toolchain:
+
+```julia
+entry = GPUCompiler.compile(:obj, job) do obj, meta
+    meta.entry.name
+end
+```
+
+When calling `compile(target, job)` in a `JuliaContext() do ... end` block instead, only use
+the resulting IR inside `LLVM.context!(LLVM.context(ir)) do ... end`. Hooks that run during or
+after optimization, like `optimize_module!` and `finish_ir!`, are called with that context
+active.
+
+To run the test suite with this toolchain, set the preference in `test/LocalPreferences.toml`,
+or in `LocalPreferences.toml` on Julia 1.10 and 1.11.
+
+
 ### Compiler development with Revise.jl
 
 Back-ends can run their compiler in the world they were loaded in (see

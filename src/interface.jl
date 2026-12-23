@@ -23,17 +23,29 @@ source_code(@nospecialize(target::AbstractCompilerTarget)) = "text"
 
 llvm_triple(@nospecialize(target::AbstractCompilerTarget)) = error("Not implemented")
 
-# may return nothing if the target is not support by the current version of LLVM.
+# may return nothing if the target is not supported by the active LLVM library.
 # the caller owns the returned target machine; see `with_llvm_machine`.
 function llvm_machine(@nospecialize(target::AbstractCompilerTarget))
     triple = llvm_triple(target)
 
-    t = LLVM.Target(triple=triple)
+    t = lookup_target(triple)
+    t === nothing && return nothing
 
     tm = LLVM.TargetMachine(t, triple)
     LLVM.asm_verbosity!(tm, true)
 
     return tm
+end
+
+# the active LLVM library's target for `triple`, or `nothing` if it lacks one
+function lookup_target(triple::AbstractString)
+    t = Ref{LLVM.API.LLVMTargetRef}()
+    message = Ref{Cstring}(C_NULL)
+    if LLVM.API.LLVMGetTargetFromTriple(triple, t, message) |> Bool
+        message[] == C_NULL || LLVM.API.LLVMDisposeMessage(message[])
+        return nothing
+    end
+    return LLVM.Target(t[])
 end
 
 # call `f` with a target machine for `target`, or with `nothing` if there is none, and dispose
@@ -46,11 +58,51 @@ function with_llvm_machine(f, @nospecialize(target::AbstractCompilerTarget))
     end
 end
 
-# the target's datalayout as a string, or `nothing`
-llvm_datalayout(target::AbstractCompilerTarget) = with_llvm_machine(target) do tm
-    tm === nothing && return nothing
-    LLVM.DataLayout(tm) do dl
-        string(dl)
+"""
+    llvm_library(target::AbstractCompilerTarget)::LLVM.Library
+
+The LLVM library that optimizes the code of top-level jobs for `target`. Julia's code
+generator emits IR into Julia's LLVM, from where the module moves to this library after
+linking.
+
+This is Julia's LLVM by default. GPUCompiler's own GPU targets return
+[`GPUCompiler.toolchain_library()`](@ref toolchain_library), and other targets can do the
+same; other libraries are not supported. A target that forwards `llvm_datalayout` or
+`llvm_machine` to another target should forward this function as well.
+"""
+llvm_library(@nospecialize(target::AbstractCompilerTarget)) = julia_library
+@public llvm_library
+
+"""
+    toolchain_library()::LLVM.Library
+
+The LLVM library that the selected toolchain optimizes GPU code with: libLLVMGPU with the
+`llvmgpu` toolchain, and Julia's LLVM otherwise. See [`llvm_library`](@ref).
+"""
+toolchain_library() = TOOLCHAIN === :llvmgpu ? llvmgpu_library() : julia_library
+@public toolchain_library
+
+"""
+    backend_llvm_version(target::AbstractCompilerTarget)::Union{VersionNumber,Nothing}
+
+The version of the LLVM that generates machine code for `target`, or `nothing` if another
+code generator does (e.g. libNVVM, or Apple's Metal compiler). It can differ from the version
+of the LLVM that optimizes the code, see [`llvm_library`](@ref).
+"""
+backend_llvm_version(@nospecialize(target::AbstractCompilerTarget)) =
+    LLVM.version(llvm_library(target))
+@public backend_llvm_version
+
+# the target's datalayout as a string, or `nothing`. always ask the library that optimizes the
+# code, as Julia's code generator already needs the layout the module will have there.
+function llvm_datalayout(target::AbstractCompilerTarget)
+    LLVM.library!(llvm_library(target)) do
+        with_llvm_machine(target) do tm
+            tm === nothing && return nothing
+            LLVM.DataLayout(tm) do dl
+                string(dl)
+            end
+        end
     end
 end
 
@@ -59,11 +111,15 @@ end
 llvm_targetinfo(@nospecialize(target::AbstractCompilerTarget)) = nothing
 
 # the target's datalayout, with Julia's non-integral address spaces added to it, as a
-# `DataLayout` the caller owns (or `nothing`)
+# `DataLayout` the caller owns (or `nothing`). they come before the target's own
+# non-integral address spaces (e.g. AMDGPU's), as `RemoveNIPass` removes the first set.
 function julia_datalayout(@nospecialize(target::AbstractCompilerTarget))
     dl = llvm_datalayout(target)::Union{Nothing,String}
     dl === nothing && return nothing
-    LLVM.DataLayout(dl * "-ni:10:11:12:13")
+    components = split(dl, '-')
+    i = something(findfirst(startswith("ni:"), components), length(components) + 1)
+    insert!(components, i, "ni:10:11:12:13")
+    LLVM.DataLayout(join(components, '-'))
 end
 
 have_fma(@nospecialize(target::AbstractCompilerTarget), T::Type) = false
@@ -565,6 +621,9 @@ Both relocatable strategies produce session-portable results, enabling persisten
 (`can_persist_results`); they require [`supports_relocatable_ir`](@ref). Resolving
 relocations permanently roots the referenced Julia values in the process (mirroring Julia's
 own codegen), so loaders need no GC bookkeeping of their own.
+
+The strategy is queried both before and after the module moves to the library that optimizes
+it (see [`llvm_library`](@ref)), so it must not depend on the active library.
 
 When [`supports_relocatable_ir`](@ref) is false, Julia may still embed unrecorded addresses.
 A back-end may lower the records it does receive with any strategy, but the result remains

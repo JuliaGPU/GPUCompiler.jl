@@ -94,6 +94,11 @@ source_code(target::MetalCompilerTarget) = "llvm"
 # Metal is not supported by our LLVM builds, so we can't get a target machine
 llvm_machine(::MetalCompilerTarget) = nothing
 
+llvm_library(::MetalCompilerTarget) = toolchain_library()
+
+# Apple's compiler generates code from the AIR
+backend_llvm_version(::MetalCompilerTarget) = nothing
+
 # Apple's toolchain encodes the AIR version in the architecture component of the triple, as
 # `air64_v<major><minor>` (e.g. `air64_v26` for AIR 2.6). Tools like metal-opt derive the
 # expected AIR version from the triple and complain when the `air.version` module metadata
@@ -1610,6 +1615,17 @@ function downgrade(input::Vector{UInt8}, version::VersionNumber)
     external_result(backend, status, "Failed to downgrade bitcode to LLVM $(version)",
                     message[], String[], input)
     return take_buffer(backend, buffer[])
+end
+
+# the newest version of LLVM up to `major` that LLVMDowngrader_jll can downgrade bitcode to
+function downgrade_target(major::Integer)
+    backend = ExternalBackend(LLVMDowngrader_jll.libllvm_downgrade, "LLVMDG")
+    count = Ref{Csize_t}()
+    names = @ccall $(api(backend, "GetTargets"))(count::Ptr{Csize_t})::Ptr{Cstring}
+    versions = [VersionNumber(unsafe_string(unsafe_load(names, i))) for i in 1:count[]]
+    filter!(v -> v.major <= major, versions)
+    isempty(versions) && error("LLVMDowngrader_jll cannot downgrade bitcode to LLVM $major or older")
+    return maximum(versions)
 end
 
 

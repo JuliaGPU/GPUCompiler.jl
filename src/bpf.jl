@@ -9,11 +9,16 @@ Base.@kwdef struct BPFCompilerTarget <: AbstractCompilerTarget
 end
 
 llvm_triple(::BPFCompilerTarget) = "bpf-bpf-bpf"
-llvm_datalayout(::BPFCompilerTarget) = "e-m:e-p:64:64-i64:64-n32:64-S128"
+# spell out the alignment of i128, whose default differs between versions of LLVM
+llvm_datalayout(::BPFCompilerTarget) =
+    "e-m:e-p:64:64-i64:64-i128:$(8 * Base.datatype_alignment(Int128))-n32:64-S128"
+
+llvm_library(::BPFCompilerTarget) = toolchain_library()
 
 function llvm_machine(target::BPFCompilerTarget)
     triple = llvm_triple(target)
-    t = LLVM.Target(;triple=triple)
+    t = lookup_target(triple)
+    t === nothing && return nothing
 
     cpu = ""
     feat = ""

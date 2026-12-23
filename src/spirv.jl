@@ -76,7 +76,10 @@ Base.@kwdef struct SPIRVCompilerTarget <: AbstractCompilerTarget
     # without optimization.
     supports_generic_pointers::Bool = false
 
-    backend::Symbol = isavailable(SPIRV_LLVM_Backend_jll) ? :llvm : :khronos
+    # the code generator: LLVM's SPIR-V back-end (`:llvm`; SPIRV_LLVM_Backend_jll or libLLVMGPU
+    # depending on the toolchain) or the Khronos translator (`:khronos`)
+    backend::Symbol = TOOLCHAIN === :llvmgpu || isavailable(SPIRV_LLVM_Backend_jll) ?
+                      :llvm : :khronos
 
     # the driver that will consume the SPIR-V, used to work around its bugs. `:generic` if
     # unknown, `:intel` for Intel's GPU driver (NEO, with IGC), `:pocl`, `:nvidia`, ...
@@ -100,8 +103,40 @@ function llvm_triple(target::SPIRVCompilerTarget)
     end
 end
 
-# SPIRV is not supported by our LLVM builds, so we can't get a target machine
-llvm_machine(::SPIRVCompilerTarget) = nothing
+llvm_library(::SPIRVCompilerTarget) = toolchain_library()
+
+# only libLLVMGPU has the SPIR-V target, and the `spir` triples that the Khronos translator
+# takes don't have a target machine at all.
+function llvm_machine(target::SPIRVCompilerTarget)
+    (is_llvmgpu() && target.backend === :llvm) || return nothing
+    if target.version !== nothing && !(v"1.0" <= target.version <= v"1.6")
+        error("Unsupported SPIR-V version $(target.version) for the SPIR-V back-end")
+    end
+    triple = llvm_triple(target)
+    t = LLVM.Target(; triple)
+    # target machines take the enabled extensions from a command-line option
+    extensions = spirv_extensions(target)
+    option = spirv_extensions_option(extensions)
+    with_llvmgpu_lock() do
+        try
+            LLVM.clopts(option)
+        catch err
+            err isa LLVM.LLVMException || rethrow()
+            error("Invalid SPIR-V extensions $(repr(extensions)): $(err.info)")
+        end
+        LLVM.TargetMachine(t, triple)
+    end
+end
+
+function backend_llvm_version(target::SPIRVCompilerTarget)
+    target.backend === :khronos && return nothing
+    # (without the back-end, `mcgen` reports a clearer error)
+    if TOOLCHAIN === :julia &&
+       isavailable(SPIRV_LLVM_Backend_jll) && Base.invokelatest(SPIRV_LLVM_Backend_jll.is_available)
+        return llvm_version(ExternalBackend(SPIRV_LLVM_Backend_jll.libspirv, "SPIRV"))
+    end
+    return @invoke backend_llvm_version(target::AbstractCompilerTarget)
+end
 
 function runtime_cstring_type(job::CompilerJob{SPIRVCompilerTarget})
     LLVM.DataLayout(llvm_datalayout(job.config.target)) do dl
@@ -155,6 +190,19 @@ function spirv_extensions(target::SPIRVCompilerTarget)
         spec = isempty(spec) ? "+$ext" : "$spec,+$ext"
     end
     return spec
+end
+
+# the `--spirv-ext` option that enables exactly `extensions`. it wants a sign before every
+# name but `all`, which SPIRV_LLVM_Backend_jll doesn't require. extensions that the option
+# disables stay disabled for the rest of the process, so reject those.
+function spirv_extensions_option(extensions::String)
+    names = map(filter!(!isempty, strip.(split(extensions, ',')))) do extension
+        startswith(extension, '-') &&
+            error("Cannot disable SPIR-V extensions ($extension) with the llvmgpu toolchain")
+        name = lstrip(extension, '+')
+        name == "all" ? name : "+" * name
+    end
+    return "--spirv-ext=" * join(names, ',')
 end
 
 # without an `i128` entry, LLVM aligns i128 like i64, while Julia aligns `Int128` to 16 bytes
@@ -525,7 +573,9 @@ end
 
     # translate to SPIR-V
     input = bitcode(mod)
-    spirv = if target.backend === :llvm
+    spirv = if is_llvmgpu(mod.library) && target.backend === :llvm
+        llvmgpu_emit(job, mod, LLVM.CodeGenFileType.Object)
+    elseif target.backend === :llvm
         # compile in-process through libspirv. the back-end derives the triple from the
         # options; unlike `llc`, it rejects unknown extensions instead of ignoring them.
         backend = ExternalBackend(SPIRV_LLVM_Backend_jll.libspirv, "SPIRV")
