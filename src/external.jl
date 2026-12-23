@@ -42,7 +42,7 @@ function external_call_target(mi::Core.MethodInstance)
     _, lib, name = Base.unwrap_unionall(mi.specTypes).parameters
     Base.issingletontype(lib) ||
         error("A library of device code must be the instance of a singleton type, not a $lib")
-    return lib.instance, String(name.parameters[1])
+    return lib.instance, String(name.parameters[1]::Symbol)
 end
 
 # names that the compiler gives a meaning to

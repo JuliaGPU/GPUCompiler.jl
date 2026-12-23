@@ -778,7 +778,7 @@ function check_allocation!(builder::IRBuilder, typ::LLVM.Value, relocs::Relocati
     # emit a call to a marker, passing the name of the type
     bb = builder.insert_block
     mod = bb.parent.parent
-    name = globalstring_ptr!(builder, string(T), "allocated_type")
+    name = globalstring_ptr!(builder, latest_string(T), "allocated_type")
     marker_type = LLVM.FunctionType(LLVM.VoidType(), [name.value_type])
     marker = get!(mod.functions, UNSUPPORTED_ALLOCATION_MARKER) do
         LLVM.Function(mod, UNSUPPORTED_ALLOCATION_MARKER, marker_type)

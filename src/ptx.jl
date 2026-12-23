@@ -1057,14 +1057,14 @@ function nvvm_reflect!(@nospecialize(job::CompilerJob), mod::LLVM.Module)
             if !isa(sym, LLVM.GlobalVariable)
                 @safe_error """Unrecognized format of __nvvm_reflect call:
                                $(string(call))
-                               Operand should be a global variable, got a $(typeof(sym)). Please file an issue."""
+                               Operand should be a global variable, got a $(nameof(typeof(sym))). Please file an issue."""
                 continue
             end
             sym_op = sym.initializer
             if sym_op === nothing || !isstring(sym_op)
                 @safe_error """Unrecognized format of __nvvm_reflect call:
                                $(string(call))
-                               Operand should be a constant string, got a $(typeof(sym_op)). Please file an issue."""
+                               Operand should be a constant string, got a $(nameof(typeof(sym_op))). Please file an issue."""
                 continue
             end
             reflect_arg = chop(String(sym_op))  # without the terminating NUL
