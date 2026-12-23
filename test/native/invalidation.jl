@@ -62,10 +62,11 @@
     @test ok
 end
 
-@testset "extending Base's printing does not invalidate the compiler" begin
+@testset "extending Base functions does not invalidate the compiler" begin
     # Packages extend `show(::IO, ::Type)`, which should not invalidate the compiler just
     # because it prints types in, e.g., error messages. That happens when those types are not
-    # known, so compile functions that use containers of values.
+    # known, so compile functions that use containers of values. The same goes for other
+    # functions that packages extend, like `startswith` (Tables.jl).
     script = raw"""
         using GPUCompiler, LLVM
 
@@ -91,6 +92,9 @@ end
             "unsupported_reflection" =>
                 ((f, jobs) -> GPUCompiler.unsupported_reflection(f, jobs[1]),
                  (Symbol, Vector{Any})),
+            "lower_external_calls!" =>
+                ((mod, compiled) -> GPUCompiler.lower_external_calls!(mod, compiled),
+                 (LLVM.Module, Dict{Any,Any})),
         ]
         function isvalid_code((f, types))
             mi = only(Base.specializations(only(methods(f, types))))
@@ -108,6 +112,7 @@ end
 
         struct Foo end
         Base.show(io::IO, ::Type{Foo}) = print(io, "Foo")
+        Base.startswith(::Foo, ::AbstractString) = false
 
         invalidated = [name for (name, f) in functions if !isvalid_code(f)]
         isempty(invalidated) || println(stderr, "invalidated: ", join(invalidated, ", "))
