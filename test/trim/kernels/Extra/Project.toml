@@ -1,9 +1,0 @@
-name = "Extra"
-uuid = "0ef12cb9-3251-4e7e-8542-76ccd79422a3"
-version = "0.1.0"
-
-[deps]
-Values = "15f5f4bd-10bf-480f-b6b5-f6c37c1922c8"
-
-[sources]
-Values = {path = "../Values"}
