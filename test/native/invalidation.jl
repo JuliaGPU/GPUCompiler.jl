@@ -66,7 +66,7 @@ end
     # Packages extend `show(::IO, ::Type)`, which should not invalidate the compiler just
     # because it prints types in, e.g., error messages. That happens when those types are not
     # known, so compile functions that use containers of values. The same goes for other
-    # functions that packages extend, like `startswith` (Tables.jl).
+    # functions that packages extend, like `startswith` (Tables.jl) and `!=` (ReverseDiff.jl).
     script = raw"""
         using GPUCompiler, LLVM
 
@@ -95,6 +95,14 @@ end
             "lower_external_calls!" =>
                 ((mod, compiled) -> GPUCompiler.lower_external_calls!(mod, compiled),
                  (LLVM.Module, Dict{Any,Any})),
+            "call!(::DeviceLibraryMethod)" =>
+                ((jobs, builder, rt, vals) ->
+                    LLVM.call!(builder, rt, [vals[1]]; job=jobs[1]),
+                 (Vector{CompilerJob}, LLVM.IRBuilder, GPUCompiler.DeviceLibraryMethod, Values)),
+            "emit_exception!" =>
+                ((jobs, builder, names, vals) ->
+                    GPUCompiler.emit_exception!(jobs[1], builder, names[1], vals[1]),
+                 (Vector{CompilerJob}, LLVM.IRBuilder, Vector{Any}, Values)),
         ]
         function isvalid_code((f, types))
             mi = only(Base.specializations(only(methods(f, types))))
@@ -113,6 +121,9 @@ end
         struct Foo end
         Base.show(io::IO, ::Type{Foo}) = print(io, "Foo")
         Base.startswith(::Foo, ::AbstractString) = false
+        Base.:(!=)(::Foo, ::Integer) = true
+        struct Index <: Integer end
+        (::Type{T})(::Index) where {T<:Union{Signed,Unsigned}} = T(1)
 
         invalidated = [name for (name, f) in functions if !isvalid_code(f)]
         isempty(invalidated) || println(stderr, "invalidated: ", join(invalidated, ", "))

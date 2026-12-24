@@ -281,9 +281,9 @@ function emit_exception!(@nospecialize(job::CompilerJob), builder, name, inst;
     if job.config.debug_level >= 1
         name = globalstring_ptr!(builder, name, "exception")
         if job.config.debug_level == 1
-            call!(builder, Runtime.get(:report_exception), [name]; job)
+            call!(builder, Runtime.get(:report_exception), LLVM.Value[name]; job)
         else
-            call!(builder, Runtime.get(:report_exception_name), [name]; job)
+            call!(builder, Runtime.get(:report_exception_name), LLVM.Value[name]; job)
         end
     end
 
@@ -297,7 +297,7 @@ function emit_exception!(@nospecialize(job::CompilerJob), builder, name, inst;
             func = globalstring_ptr!(builder, String(frame.func), "di_func")
             file = globalstring_ptr!(builder, String(frame.file), "di_file")
             line = ConstantInt(ft.parameters[4], frame.line)
-            call!(builder, rt, [idx, func, file, line]; job)
+            call!(builder, rt, LLVM.Value[idx, func, file, line]; job)
         end
     end
 

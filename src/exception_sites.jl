@@ -150,7 +150,7 @@ function emit_exception_site!(@nospecialize(job::CompilerJob), builder::IRBuilde
         ConstantInt(Int32(0))
     end
 
-    call = call!(builder, Runtime.get(:exception_site), [id]; job)
+    call = call!(builder, Runtime.get(:exception_site), LLVM.Value[id]; job)
     # until the site is resolved, LLVM must neither merge reporting calls nor inline them
     # (which would separate the id from the call that identifies the site)
     push!(call.function_attributes, EnumAttribute("nomerge"))
