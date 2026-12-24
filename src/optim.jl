@@ -744,7 +744,7 @@ function (self::LowerGCFrame)(fun::LLVM.Function)
                 position!(builder, LLVM.before(call))
                 builder.debug_location = call.debug_location
                 check_allocation!(builder, typ, self.relocs)
-                ptr = call!(builder, Runtime.get(:gc_pool_alloc), [sz])
+                ptr = call!(builder, Runtime.get(:gc_pool_alloc), LLVM.Value[sz])
                 replace_uses!(call, ptr)
             end
 
