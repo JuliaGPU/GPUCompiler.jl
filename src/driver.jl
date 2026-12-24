@@ -604,30 +604,10 @@ end
     entrypoints = filter(((job′, _),) -> job′ === job || job′.config.kernel, jobs)
 
     if job.config.toplevel && job.config.libraries
-        # load the runtime outside of a timing block (because it recurses into the compiler)
-        if !uses_julia_runtime(job)
-            runtime, runtime_relocs = load_runtime(job)
-        end
-
         @tracepoint "Library linking" begin
-            # target-specific libraries
             @tracepoint "target libraries" link_libraries!(job, ir)
-
-            # GPU run-time library
-            if !uses_julia_runtime(job)
-                @tracepoint "runtime library" begin
-                    declare_late_runtime_functions!(job, ir)
-                    link_relocatable!(ir, relocations, runtime, runtime_relocs;
-                                      only_needed=true)
-                    # the linked runtime may itself allocate. import what that requires
-                    # before internalization, so that linking again reuses the rest.
-                    if declare_late_runtime_functions!(job, ir)
-                        runtime, runtime_relocs = load_runtime(job)
-                        link_relocatable!(ir, relocations, runtime, runtime_relocs;
-                                          only_needed=true)
-                    end
-                end
-            end
+            @tracepoint "device libraries" link_device_libraries!(job, ir, relocations;
+                                                                  legalized=false)
         end
     end
 
@@ -667,6 +647,7 @@ end
                 run!(InternalizePass(; preserved_gvs), ir, tm)
             end
 
+            prepare_device_ir!(job, ir)
             finish_linked_module!(job, ir)
             lower_syncscopes!(job, ir)
 
@@ -720,6 +701,15 @@ function finish_llvm!(@nospecialize(job::CompilerJob), ir::LLVM.Module, entry_fn
                         end
                     end
                 end
+            else
+                job.config.libraries && legalize_and_link!(job, ir, relocations)
+                internalize_late_runtime_functions!(ir)
+            end
+
+            # Late imports may have added relocations since the first pass.
+            if resolve_early && !isempty(relocations)
+                prune_dead_relocations!(ir, relocations)
+                bake_relocations!(ir, relocations)
             end
 
             if job.config.cleanup

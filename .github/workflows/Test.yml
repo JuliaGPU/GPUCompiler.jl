@@ -174,11 +174,11 @@ jobs:
         uses: julia-actions/cache@v3
 
       - name: Install JuliaC
-        run: julia --project="$RUNNER_TEMP/juliac" -e 'using Pkg; Pkg.add("JuliaC")'
+        run: julia --project=test/trim/juliac -e 'using Pkg; Pkg.instantiate()'
 
       - name: Build the executable
         run: |
-          julia --project="$RUNNER_TEMP/juliac" -e 'using JuliaC; JuliaC.main(ARGS)' -- \
+          julia --project=test/trim/juliac -e 'using JuliaC; JuliaC.main(ARGS)' -- \
             --output-exe trimtest --bundle "$RUNNER_TEMP/build" --trim=safe --experimental \
             test/trim
 

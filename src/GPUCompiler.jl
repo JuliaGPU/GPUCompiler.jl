@@ -8,6 +8,8 @@ using ExprTools: splitdef, combinedef
 
 using Libdl
 
+using GPUToolbox: @gcsafe_ccall
+
 using Preferences
 
 const ENABLE_TRACY = parse(Bool, @load_preference("tracy", "false"))
@@ -74,6 +76,7 @@ include("bpf.jl")
 include("metal.jl")
 
 include("runtime.jl")
+using .Runtime: DeviceLibraryMethod
 
 # compiler implementation
 include("deprecated.jl")
@@ -89,6 +92,7 @@ include("addrspaces.jl")
 include("optim.jl")
 include("validation.jl")
 include("rtlib.jl")
+include("devicelib.jl")
 include("mcgen.jl")
 include("debug.jl")
 include("driver.jl")
@@ -105,6 +109,7 @@ function __init__()
     STDERR_HAS_COLOR[] = has_color(stderr)
     empty!(session_results_cache)
     @atomic llvmgpu_state.library = nothing
+    empty!(bitcode_files)
 
     @static if !HAS_INTEGRATED_CACHE
         # CodeInstances created by GPUCompiler's precompile workload are process-local.

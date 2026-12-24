@@ -1367,7 +1367,7 @@ function rewrite_state_uses!(f, ft, state_intr, state_intr_ft)
                           val.operand_bundles)
                 else
                     # TODO: invoke and callbr
-                    error("Rewrite of $(typeof(val))-based calls is not implemented: $val")
+                    error("Rewrite of $(nameof(typeof(val)))-based calls is not implemented: $val")
                 end
                 new_val.callconv = val.callconv
                 copy_call_attributes!(new_val, val)
@@ -1399,7 +1399,7 @@ function rewrite_state_uses!(f, ft, state_intr, state_intr_ft)
             elseif val isa ConstantExpr
                 rewrite_state_uses!(val, ft, state_intr, state_intr_ft)
             else
-                error("Cannot rewrite $(typeof(val)) use of function: $val")
+                error("Cannot rewrite $(nameof(typeof(val))) use of function: $val")
             end
         end
     end
@@ -1984,7 +1984,7 @@ function rewrite_input_uses!(f, new_f, nargs)
                           val.operand_bundles)
                 else
                     # TODO: invoke and callbr
-                    error("Rewrite of $(typeof(val))-based calls is not implemented: $val")
+                    error("Rewrite of $(nameof(typeof(val)))-based calls is not implemented: $val")
                 end
                 new_val.callconv = val.callconv
                 copy_call_attributes!(new_val, val)

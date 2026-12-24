@@ -445,6 +445,23 @@ end
         MetalCompilerTarget(; macos=v"15", metal=v"3.2", air=v"2.7")) === nothing
 end
 
+@testset "elementwise scalarization" begin
+    JuliaContext() do ctx
+        @dispose mod=parse(LLVM.Module, """
+            declare <2 x float> @llvm.powi.v2f32.i32(<2 x float>, i32)
+            define <2 x float> @test(<2 x float> %value, i32 %power) {
+                %result = call afn <2 x float> @llvm.powi.v2f32.i32(<2 x float> %value, i32 %power)
+                ret <2 x float> %result
+            }
+            """) begin
+            @test GPUCompiler.scalarize_vector_calls!((call, intrinsic) -> true,
+                                                       mod.functions["test"])
+            @test verify(mod) === nothing
+            @test count("call afn float @llvm.powi.f32.i32", string(mod)) == 2
+        end
+    end
+end
+
 @testset "has_color" begin
     @test !GPUCompiler.has_color(IOBuffer())
     @test !GPUCompiler.has_color(IOContext(IOBuffer()))

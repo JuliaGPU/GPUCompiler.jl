@@ -113,10 +113,13 @@ function external_compile(backend::ExternalBackend, input::Vector{UInt8}, option
     message = Ref{Cstring}(C_NULL)
     compile = api(backend, "Compile")
     handler = @cfunction(external_diagnostic, Cvoid, (Cint, Cstring, Ptr{Cvoid}))
+    # code generation can take seconds, so don't hold up collections on other threads. the
+    # diagnostics handler must not switch tasks, as the GC state is that of the thread.
     status = GC.@preserve diagnostics begin
-        @ccall $compile(input::Ptr{UInt8}, length(input)::Csize_t, options::Ptr{Cvoid},
-                        handler::Ptr{Cvoid}, pointer_from_objref(diagnostics)::Ptr{Cvoid},
-                        buffer::Ptr{Ptr{Cvoid}}, message::Ptr{Cstring})::Cint
+        @gcsafe_ccall $compile(input::Ptr{UInt8}, length(input)::Csize_t,
+                               options::Ptr{Cvoid}, handler::Ptr{Cvoid},
+                               pointer_from_objref(diagnostics)::Ptr{Cvoid},
+                               buffer::Ptr{Ptr{Cvoid}}, message::Ptr{Cstring})::Cint
     end
     external_result(backend, status, what, message[], diagnostics, input; warn)
     return take_buffer(backend, buffer[])
@@ -560,3 +563,150 @@ function load_pointer_as_word!(builder::IRBuilder, load::LLVM.LoadInst, T_word::
     erase!(load)
     return word
 end
+
+# Reuse a matching declaration or create one with `create()`.
+function declare!(create, mod::LLVM.Module, name::String, ft::LLVM.FunctionType)
+    # A local definition can have the same name but different semantics.
+    existing = get(mod.functions, name, nothing)
+    if existing !== nothing && !isdeclaration(existing) &&
+       existing.linkage in (LLVM.Linkage.Internal, LLVM.Linkage.Private)
+        existing.name = "$name.local"
+    end
+
+    f = get!(create, mod.functions, name)
+    f.function_type == ft ||
+        error("Conflicting declarations of $name: $(f.function_type) and $ft")
+    return f
+end
+declare!(mod::LLVM.Module, name::String, ft::LLVM.FunctionType) =
+    declare!(() -> LLVM.Function(mod, name, ft), mod, name, ft)
+
+# Infer the declaration from the argument types and the requested return type.
+function call_declared!(builder::IRBuilder, name::String, T_ret::LLVMType,
+                        args::Vector{<:LLVM.Value})
+    mod = builder.insert_block.parent.parent
+    ft = LLVM.FunctionType(T_ret, LLVMType[arg.value_type for arg in args])
+    return call!(builder, ft, declare!(mod, name, ft), args)
+end
+
+# LLVM and AIR use suffixes such as `v4f32` to distinguish overloads.
+function type_suffix(@nospecialize(typ::LLVMType))
+    typ isa LLVM.IntegerType && return "i$(typ.width)"
+    typ isa LLVM.HalfType && return "f16"
+    typ isa LLVM.BFloatType && return "bf16"
+    typ isa LLVM.FloatType && return "f32"
+    typ isa LLVM.DoubleType && return "f64"
+    typ isa LLVM.VectorType && return "v$(typ.length)$(type_suffix(typ.element_type))"
+    error("Unsupported intrinsic type: $typ")
+end
+
+# The LLVM C API doesn't expose `getPrimitiveSizeInBits`.
+function julia_float_type(typ::LLVMType)
+    typ isa LLVM.HalfType && return Float16
+    typ isa LLVM.FloatType && return Float32
+    typ isa LLVM.DoubleType && return Float64
+    error("Unsupported floating-point type: $typ")
+end
+
+# Match calls by ID because LLVM can't give the name of an overloaded intrinsic
+# without its types. Resolve names with the active LLVM and skip unknown intrinsics.
+intrinsic_table(table) = Dict(intr => val for (intr, val) in
+                              ((tryparse(LLVM.Intrinsic, name), val) for (name, val) in table)
+                              if intr !== nothing)
+
+function called_intrinsic(@nospecialize(inst::LLVM.Instruction))
+    inst isa LLVM.CallBase || return nothing
+    callee = inst.called_function
+    return callee === nothing ? nothing : callee.intrinsic
+end
+
+# Julia leaves some instructions without a location. LLVM needs one to inline a
+# replacement call into a function with debug info.
+function call_location(inst::LLVM.Instruction)
+    loc = inst.debug_location
+    loc === nothing || return loc
+    subprogram = inst.parent.parent.subprogram
+    return subprogram === nothing ? nothing : DILocation(0, 0, subprogram)
+end
+
+# Call `lower(builder, call, intrinsic)` with the builder positioned before each call.
+# Return a replacement value, `:erase` to delete the call, or `nothing` to leave it alone.
+# We collect calls up front, so `lower` may insert instructions but must leave the other
+# calls in place.
+function lower_intrinsic_calls!(lower, fun::LLVM.Function)
+    calls = LLVM.CallBase[]
+    for bb in fun.blocks, inst in bb.instructions
+        inst isa LLVM.CallBase || continue
+        called_intrinsic(inst) === nothing || push!(calls, inst)
+    end
+    isempty(calls) && return false
+    changed = false
+    @dispose builder=IRBuilder() begin
+        for call in calls
+            position!(builder, LLVM.before(call))
+            builder.debug_location = call_location(call)
+            new = lower(builder, call, called_intrinsic(call))
+            new === nothing && continue
+            new === :erase || replace_uses!(call, new)
+            erase!(call)
+            changed = true
+        end
+    end
+    return changed
+end
+
+"""
+    scalarize_vector_calls!(select, fun)
+
+Replace each call selected by `select(call, intrinsic)` with one scalar call per lane.
+Select only elementwise intrinsics returning a fixed vector or a struct of fixed vectors.
+All lanes use the same scalar operands, e.g. the exponent of `llvm.powi`. The new calls
+keep the original fast-math flags and debug location.
+"""
+function scalarize_vector_calls!(select, fun::LLVM.Function)
+    lower_intrinsic_calls!(fun) do builder, call, intrinsic
+        select(call, intrinsic) || return nothing
+        result_type = call.value_type
+        fields = result_type isa LLVM.StructType ? collect(result_type.elements) :
+                                                   LLVMType[result_type]
+        all(typ -> typ isa LLVM.VectorType, fields) || return nothing
+        # Keep the captured lane count concrete to avoid invalidations from unrelated methods.
+        lanes = (first(fields)::LLVM.VectorType).length
+        all(typ -> (typ::LLVM.VectorType).length == lanes, fields) ||
+            error("Mismatched vector result lengths")
+        scalar_fields = LLVMType[typ.element_type for typ in fields]
+        scalar_result = result_type isa LLVM.StructType ? LLVM.StructType(scalar_fields) :
+                                                          only(scalar_fields)
+        args = collect(call.arguments)
+        scalar_types = LLVMType[arg.value_type isa LLVM.VectorType ?
+                               arg.value_type.element_type : arg.value_type for arg in args]
+        scalar_name = call.called_function.name
+        for typ in unique(vcat(fields, LLVMType[arg.value_type for arg in args]))
+            typ isa LLVM.VectorType || continue
+            scalar_name = replace(scalar_name, type_suffix(typ) => type_suffix(typ.element_type))
+        end
+        scalar_type = LLVM.FunctionType(scalar_result, scalar_types)
+        scalar = declare!(fun.parent, scalar_name, scalar_type)
+        results = LLVM.Value[PoisonValue(typ) for typ in fields]
+        for lane in 0:lanes-1
+            index = ConstantInt(LLVM.Int32Type(), lane)
+            lane_args = LLVM.Value[arg.value_type isa LLVM.VectorType ?
+                                  extract_element!(builder, arg, index) : arg for arg in args]
+            value = call!(builder, scalar_type, scalar, lane_args)
+            supports_fast_math(value) && (value.fast_math = call.fast_math)
+            for field in eachindex(fields)
+                element = result_type isa LLVM.StructType ?
+                          extract_value!(builder, value, field - 1) : value
+                results[field] = insert_element!(builder, results[field], element, index)
+            end
+        end
+        result_type isa LLVM.StructType || return only(results)
+        result = PoisonValue(result_type)
+        for field in eachindex(fields)
+            result = insert_value!(builder, result, results[field], field - 1)
+        end
+        result
+    end
+end
+
+@public call_declared!, lower_intrinsic_calls!, scalarize_vector_calls!

@@ -365,8 +365,8 @@ function finish_module!(@nospecialize(job::CompilerJob{PTXCompilerTarget}),
     return entry
 end
 
-function finish_linked_module!(@nospecialize(job::CompilerJob{PTXCompilerTarget}),
-                               mod::LLVM.Module)
+function prepare_device_ir!(@nospecialize(job::CompilerJob{PTXCompilerTarget}),
+                            mod::LLVM.Module)
     # fold `__nvvm_reflect` calls, now that libdevice has been linked. we do this
     # ourselves, and not from the in-process LLVM's NVVMReflectPass (scheduled by the
     # NVPTX TargetMachine's pipeline start callbacks since LLVM 17), because that pass
@@ -1016,8 +1016,9 @@ function nvvm_reflect!(@nospecialize(job::CompilerJob), mod::LLVM.Module)
     changed = false
     @tracepoint "nvvmreflect" begin
 
-    # pull __CUDA_FTZ from the nvvm-reflect-ftz module flag (same source LLVM uses)
-    ftz_val = 0
+    # Only the top-level module carries `nvvm-reflect-ftz`. When preparing a library
+    # function on its own, use the same value `finish_module!` sets there.
+    ftz_val = Int(job.config.target.fastmath)
     if haskey(mod.flags, "nvvm-reflect-ftz")
         flag = mod.flags["nvvm-reflect-ftz"]
         if flag isa LLVM.ConstantAsMetadata
@@ -1057,14 +1058,14 @@ function nvvm_reflect!(@nospecialize(job::CompilerJob), mod::LLVM.Module)
             if !isa(sym, LLVM.GlobalVariable)
                 @safe_error """Unrecognized format of __nvvm_reflect call:
                                $(string(call))
-                               Operand should be a global variable, got a $(typeof(sym)). Please file an issue."""
+                               Operand should be a global variable, got a $(nameof(typeof(sym))). Please file an issue."""
                 continue
             end
             sym_op = sym.initializer
             if sym_op === nothing || !isstring(sym_op)
                 @safe_error """Unrecognized format of __nvvm_reflect call:
                                $(string(call))
-                               Operand should be a constant string, got a $(typeof(sym_op)). Please file an issue."""
+                               Operand should be a constant string, got a $(nameof(typeof(sym_op))). Please file an issue."""
                 continue
             end
             reflect_arg = chop(String(sym_op))  # without the terminating NUL

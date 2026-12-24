@@ -1,6 +1,6 @@
 name = "GPUCompiler"
 uuid = "61eb1bfa-7361-4325-ad38-22787b887f55"
-version = "2.32.0"
+version = "2.33.0"
 authors = ["Tim Besard <tim.besard@gmail.com>"]
 
 [workspace]
@@ -51,7 +51,7 @@ GPUToolbox = "3.9"
 Highlights = "0.6"
 InteractiveUtils = "1"
 JuliaIR = "0.4"
-LLVM = "10.13"
+LLVM = "10.14"
 LLVMGPU_jll = "1.6.1"
 LLVMDowngrader_jll = "0.11, 0.12, 0.13"
 Libdl = "1"

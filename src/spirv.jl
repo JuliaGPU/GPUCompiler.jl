@@ -545,10 +545,10 @@ function translate(input::Vector{UInt8}, options::Ref{LLVMSPIRVTranslateOptions}
     backend = ExternalBackend(SPIRV_LLVM_Translator_jll.libllvm_spirv, "LLVMSPIRV")
     buffer = Ref{Ptr{Cvoid}}(C_NULL)
     message = Ref{Cstring}(C_NULL)
-    status = @ccall $(api(backend, "Translate"))(input::Ptr{UInt8}, length(input)::Csize_t,
-                                                 options::Ptr{Cvoid},
-                                                 buffer::Ptr{Ptr{Cvoid}},
-                                                 message::Ptr{Cstring})::Cint
+    translate = api(backend, "Translate")
+    status = @gcsafe_ccall $translate(input::Ptr{UInt8}, length(input)::Csize_t,
+                                      options::Ptr{Cvoid}, buffer::Ptr{Ptr{Cvoid}},
+                                      message::Ptr{Cstring})::Cint
     external_result(backend, status, "Failed to translate LLVM code to SPIR-V",
                     message[], String[], input)
     return take_buffer(backend, buffer[])

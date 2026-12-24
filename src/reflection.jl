@@ -336,7 +336,7 @@ code_native(@nospecialize(job::CompilerJob); kwargs...) =
 code_native(io::IO, @nospecialize(job); kwargs...) = throw(unsupported_reflection(:code_native, job))
 
 unsupported_reflection(f::Symbol, @nospecialize(job)) =
-    ArgumentError("$f is not supported for jobs of type $(typeof(job))")
+    ArgumentError("$f is not supported for jobs of type $(latest_string(typeof(job)))")
 
 
 #

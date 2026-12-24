@@ -1070,5 +1070,37 @@ end
     end
 end
 
+if AMDGPU_LLVM_Backend_jll.is_available()
+@testset "external back-end diagnostics" begin
+    # LLVM warns about this function's stack frame
+    ir = """
+        target triple = "amdgcn-amd-amdhsa"
+        define amdgpu_kernel void @kernel(i32 %i) "warn-stack-size"="1" {
+          %a = alloca [64 x i32], addrspace(5)
+          %p = getelementptr [64 x i32], ptr addrspace(5) %a, i32 0, i32 %i
+          store volatile i32 1, ptr addrspace(5) %p
+          ret void
+        }"""
+    input = Context(; opaque_pointers=true) do ctx
+        @dispose mod=parse(LLVM.Module, ir) begin
+            GPUCompiler.bitcode(mod)
+        end
+    end
+
+    backend = GPUCompiler.ExternalBackend(AMDGPU_LLVM_Backend_jll.libamdgpu, "AMDGPU")
+    cpu, features = "gfx900", ""
+    warnings = String[]
+    asm = GC.@preserve cpu features begin
+        options = Ref(GPUCompiler.AMDGPUCompileOptions(
+            Base.unsafe_convert(Cstring, cpu), Base.unsafe_convert(Cstring, features),
+            2, GPUCompiler.AMDGPUAssemblyFile))
+        GPUCompiler.external_compile(backend, input, options, "failed";
+                                     warn=msg->push!(warnings, msg))
+    end
+    @test occursin("s_endpgm", String(asm))
+    @test occursin("stack frame size", only(warnings))
+end
+end
+
 end
 end # llvmgpu || :AMDGPU in LLVM.backends()
