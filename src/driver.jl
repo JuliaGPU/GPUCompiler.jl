@@ -147,7 +147,8 @@ function report_failure(f, @nospecialize(job::CompilerJob))
 end
 
 function compile_unhooked(output::Symbol, @nospecialize(job::CompilerJob);
-                          resolve_relocations::Bool=true)
+                          resolve_relocations::Bool=true,
+                          resolve_nested_deferred::Bool=false)
     if context(; throw_error=false) === nothing
         error("No active LLVM context. Use `JuliaContext()` do-block syntax to create one.")
     end
@@ -166,7 +167,7 @@ function compile_unhooked(output::Symbol, @nospecialize(job::CompilerJob);
 
     ## LLVM IR
 
-    ir, ir_meta = emit_llvm(job; resolve_relocations)
+    ir, ir_meta = emit_llvm(job; resolve_relocations, resolve_nested_deferred)
 
     if output == :llvm
         if job.config.strip
@@ -462,7 +463,8 @@ function initialize_llvm_for_output()
 end
 
 @locked function emit_llvm(@nospecialize(job::CompilerJob);
-                           resolve_relocations::Bool=true)
+                           resolve_relocations::Bool=true,
+                           resolve_nested_deferred::Bool=false)
     ccall(:jl_generating_output, Cint, ()) == 1 && initialize_llvm_for_output()
 
     @tracepoint "IR generation" begin
@@ -490,7 +492,22 @@ end
     job.config.strip || resolve_source_paths!(ir)
 
     # deferred code generation
-    has_deferred_jobs = job.config.toplevel && haskey(ir.functions, "deferred_codegen")
+    #
+    # The toplevel job resolves every request. A job compiled on behalf of another one
+    # leaves them to it: requests for the same job from different modules are then compiled
+    # once, and kernels, which are entry points, are only kept track of by the toplevel job.
+    # The markers keep their id when the module is linked into the one of the requesting
+    # job. With `resolve_nested_deferred`, a nested job resolves the requests it can before
+    # returning its module, for a compiler that transforms that module and needs the code
+    # of the requests in it, not opaque markers (e.g. Enzyme differentiating a function that
+    # requests a derivative itself, JuliaGPU/GPUCompiler.jl#629). Those are the requests for
+    # explicit jobs that aren't kernels, compiled recursively (innermost first). Requests for
+    # a function and argument types take the configuration of the toplevel job, so are left
+    # to it, like kernels.
+    has_deferred_jobs = (job.config.toplevel || resolve_nested_deferred) &&
+                        haskey(ir.functions, "deferred_codegen")
+    resolve_request(@nospecialize(spec)) =
+        job.config.toplevel || (spec isa CompilerJob && !spec.config.kernel)
     jobs = Dict{CompilerJob, String}(job => entry_fn)
     nested_jobs = Dict{CompilerJob, String}()
     kernel_worlds = Dict{CompilerJob, UInt}()
@@ -510,7 +527,9 @@ end
                 call = use.user::LLVM.CallInst
                 id = convert(Int, first(call.operands))
 
-                dyn_job = deferred_job(deferred_spec(id), job)
+                spec = deferred_spec(id)
+                resolve_request(spec) || continue
+                dyn_job = deferred_job(spec, job)
                 push!(get!(worklist, dyn_job, LLVM.CallInst[]), call)
             end
 
@@ -593,9 +612,11 @@ end
             end
         end
 
-        # all deferred compilations should have been resolved
-        @compiler_assert isempty(dyn_marker.uses) job
-        erase!(dyn_marker)
+        if job.config.toplevel
+            # all deferred compilations should have been resolved
+            @compiler_assert isempty(dyn_marker.uses) job
+        end
+        isempty(dyn_marker.uses) && erase!(dyn_marker)
     end
 
     # only deferred jobs that are kernels themselves (e.g. child kernels for dynamic
