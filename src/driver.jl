@@ -468,9 +468,9 @@ end
     @tracepoint "IR generation" begin
         ir, compiled, relocations = irgen(job)
         if job.config.entry_abi === :specfunc
-            entry_fn = compiled[job.source].specfunc
+            entry_fn = compiled[job.source].specfunc::String
         else
-            entry_fn = compiled[job.source].func
+            entry_fn = compiled[job.source].func::String
         end
         entry = ir.functions[entry_fn]
 
@@ -541,7 +541,7 @@ end
                 end
                 if dyn_entry_fn === nothing
                     dyn_ir, dyn_meta, dyn_world = @invokelatest compile_deferred(nested_job)
-                    dyn_entry_fn = dyn_meta.entry.name
+                    dyn_entry_fn = dyn_meta.entry.name::String
                     # the sibling compiler's result isn't inferred
                     dyn_compiled = dyn_meta.compiled
                     if dyn_compiled isa Dict{Any,Any}

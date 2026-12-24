@@ -1176,7 +1176,8 @@ finish_runtime_intrinsics!(@nospecialize(job::CompilerJob), mod::LLVM.Module) = 
 finish_ir!(@nospecialize(job::CompilerJob), mod::LLVM.Module, entry::LLVM.Function) =
     entry
 
-# the errors that make a module invalid for this back-end. back-ends can also implement the
-# three-argument form, to record the calls that reach an error (see `record_callers!`)
+# the errors that make a module invalid for this back-end, as a `Vector{IRError}`. back-ends
+# can also implement the three-argument form, to record the calls that reach an error (see
+# `record_callers!`)
 validate_ir(@nospecialize(job::CompilerJob), mod::LLVM.Module) = IRError[]
 validate_ir(@nospecialize(job::CompilerJob), mod::LLVM.Module, callers) = validate_ir(job, mod)
