@@ -179,8 +179,11 @@ end
 function compile_library_function(@nospecialize(job::CompilerJob), method::DeviceLibraryMethod)
     # Only the importing module may resolve relocations. Baking addresses here would
     # make cached bitcode specific to this process.
-    mod, meta = compile_unhooked(:llvm, job; resolve_relocations=false)
-    ft = meta.entry.function_type
+    res, meta = compile_unhooked(:llvm, job; resolve_relocations=false)
+    mod = res::LLVM.Module
+    entry = meta.entry::LLVM.Function
+    relocs = meta.relocations::Relocations
+    ft = entry.function_type
     expected_ft = runtime_function_type(job, method)
     if ft != expected_ft
         dispose(mod)
@@ -188,27 +191,27 @@ function compile_library_function(@nospecialize(job::CompilerJob), method::Devic
     end
 
     # Julia can emit unused runtime declarations that would trigger extra imports.
-    collect_cglobal_relocations!(job, mod, meta.relocations)
+    collect_cglobal_relocations!(job, mod, relocs)
     with_llvm_machine(job.config.target) do tm
         run!(StripDeadPrototypesPass(), mod, tm)
     end
-    prune_dead_relocations!(mod, meta.relocations)
+    prune_dead_relocations!(mod, relocs)
 
     # Deferred request IDs are process-local. The cache also lacks the mapping from
     # `external_call` names to the libraries that supply them.
-    if haskey(mod.functions, "deferred_codegen") || !isempty(external_functions(meta.compiled))
+    if haskey(mod.functions, "deferred_codegen") || !isempty(external_functions(meta.compiled::Dict{Any,Any}))
         error("Device-library function '$(method.name)' uses deferred code generation or calls an external library, which is not supported")
     end
 
     # A recursive call may already have declared the export name.
     decl = get(mod.functions, method.llvm_name, nothing)
-    if decl !== nothing && decl != meta.entry
-        @assert decl.value_type == meta.entry.value_type
-        replace_uses!(decl, meta.entry)
+    if decl !== nothing && decl != entry
+        @assert decl.value_type == entry.value_type
+        replace_uses!(decl, entry)
         erase!(decl)
     end
-    meta.entry.name = method.llvm_name
-    return mod, meta.relocations
+    entry.name = method.llvm_name
+    return mod, relocs
 end
 
 function legalize_library_function(@nospecialize(job::CompilerJob),

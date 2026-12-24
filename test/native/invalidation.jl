@@ -62,6 +62,18 @@
     @test ok
 end
 
+@testset "library compilation and optimizer pipeline types are inferred" begin
+    ci, rt = only(code_typed(GPUCompiler.compile_library_function,
+                             (CompilerJob, GPUCompiler.Runtime.DeviceLibraryMethod)))
+    @test rt === Tuple{LLVM.Module, GPUCompiler.Relocations}
+    @test !any(t -> t === Core.Box, ci.ssavaluetypes)
+    for fn in (GPUCompiler.buildNewPMPipeline!, GPUCompiler.buildOptimizerPipeline,
+               GPUCompiler.buildLoweringPipeline)
+        @test hasmethod(fn, Tuple{LLVM.PassManager, CompilerJob, Int})
+        @test !hasmethod(fn, Tuple{LLVM.PassManager, CompilerJob, Float64})
+    end
+end
+
 @testset "extending Base functions does not invalidate the compiler" begin
     # Packages extend `show(::IO, ::Type)`, which should not invalidate the compiler just
     # because it prints types in, e.g., error messages. That happens when those types are not
