@@ -50,7 +50,7 @@ function aggressiveinstcombine_pass(@nospecialize(job::CompilerJob))
 end
 
 function optimize!(@nospecialize(job::CompilerJob), mod::LLVM.Module,
-                   relocs::Relocations; opt_level=2)
+                   relocs::Relocations; opt_level::Int=2)
     optimize_julia_ir!(job, mod, relocs; opt_level)
 
     # The optimizer can introduce new operations to legalize. Import their implementations
@@ -69,7 +69,7 @@ end
 
 # Late imports run the same optimization passes as the caller before legalization.
 optimize_julia_ir!(@nospecialize(job::CompilerJob), mod::LLVM.Module, relocs::Relocations;
-                   opt_level) =
+                   opt_level::Int) =
     run_pipeline!(mpm -> buildOptimizerPipeline(mpm, job, opt_level), job, mod, relocs)
 
 function run_pipeline!(build, @nospecialize(job::CompilerJob), mod::LLVM.Module,
@@ -105,12 +105,12 @@ end
 
 # Reactant.jl and StaticRuntime.jl call this from pass pipelines of their own, which don't
 # legalize device operations.
-function buildNewPMPipeline!(mpm, @nospecialize(job::CompilerJob), opt_level)
+function buildNewPMPipeline!(mpm, @nospecialize(job::CompilerJob), opt_level::Int)
     buildOptimizerPipeline(mpm, job, opt_level)
     buildLoweringPipeline(mpm, job, opt_level)
 end
 
-function buildOptimizerPipeline(mpm, @nospecialize(job::CompilerJob), opt_level)
+function buildOptimizerPipeline(mpm, @nospecialize(job::CompilerJob), opt_level::Int)
     buildEarlySimplificationPipeline(mpm, job, opt_level)
     add!(mpm, AlwaysInlinerPass())
     buildEarlyOptimizerPipeline(mpm, job, opt_level)
@@ -130,7 +130,7 @@ function buildOptimizerPipeline(mpm, @nospecialize(job::CompilerJob), opt_level)
     end
 end
 
-function buildLoweringPipeline(mpm, @nospecialize(job::CompilerJob), opt_level;
+function buildLoweringPipeline(mpm, @nospecialize(job::CompilerJob), opt_level::Int;
                                simplify_imports::Bool=false)
     buildIntrinsicLoweringPipeline(mpm, job, opt_level)
     # After inlining, the caller's arguments can simplify a late import further.
@@ -168,7 +168,7 @@ function simplifycfg_pass(@nospecialize(job::CompilerJob), options)
     SimplifyCFGPass(; options..., switch_to_lookup)
 end
 
-function buildEarlySimplificationPipeline(mpm, @nospecialize(job::CompilerJob), opt_level)
+function buildEarlySimplificationPipeline(mpm, @nospecialize(job::CompilerJob), opt_level::Int)
     if should_verify()
         add!(mpm, FunctionPassManager()) do fpm
             add!(fpm, JuliaIR.GCInvariantVerifierPass())
@@ -208,7 +208,7 @@ function buildEarlySimplificationPipeline(mpm, @nospecialize(job::CompilerJob), 
     end
 end
 
-function buildEarlyOptimizerPipeline(mpm, @nospecialize(job::CompilerJob), opt_level)
+function buildEarlyOptimizerPipeline(mpm, @nospecialize(job::CompilerJob), opt_level::Int)
     if LLVM.version() >= v"17"
         add!(mpm, OptimizerEarlyCallbacks(; opt_level))
     end
@@ -315,7 +315,7 @@ function annotate_throw_branches!(f::LLVM.Function)
 end
 AnnotateThrowBranchesPass() = FunctionPass("GPUAnnotateThrowBranches", annotate_throw_branches!)
 
-function buildLoopOptimizerPipeline(fpm, @nospecialize(job::CompilerJob), opt_level)
+function buildLoopOptimizerPipeline(fpm, @nospecialize(job::CompilerJob), opt_level::Int)
     add!(fpm, LoopPassManager(; use_memory_ssa=true)) do lpm
         add!(lpm, JuliaIR.LowerSIMDLoopPass())
         if opt_level >= 2
@@ -372,7 +372,7 @@ function buildLoopOptimizerPipeline(fpm, @nospecialize(job::CompilerJob), opt_le
     end
 end
 
-function buildScalarOptimizerPipeline(fpm, @nospecialize(job::CompilerJob), opt_level)
+function buildScalarOptimizerPipeline(fpm, @nospecialize(job::CompilerJob), opt_level::Int)
     if opt_level >= 2
         add!(fpm, JuliaIR.AllocOptPass())
         add!(fpm, SROAPass())
@@ -420,7 +420,7 @@ function buildScalarOptimizerPipeline(fpm, @nospecialize(job::CompilerJob), opt_
     end
 end
 
-function buildVectorPipeline(fpm, @nospecialize(job::CompilerJob), opt_level)
+function buildVectorPipeline(fpm, @nospecialize(job::CompilerJob), opt_level::Int)
     # re-rotate loops that might have been unrotated in the simplification above
     add!(fpm, LoopPassManager()) do lpm
         add!(lpm, LoopRotatePass())
@@ -463,7 +463,7 @@ function buildVectorPipeline(fpm, @nospecialize(job::CompilerJob), opt_level)
     add!(fpm, InstSimplifyPass())
 end
 
-function buildIntrinsicLoweringPipeline(mpm, @nospecialize(job::CompilerJob), opt_level)
+function buildIntrinsicLoweringPipeline(mpm, @nospecialize(job::CompilerJob), opt_level::Int)
     add!(mpm, JuliaIR.RemoveNIPass())
 
     # lower GC intrinsics
@@ -567,7 +567,7 @@ function buildIntrinsicLoweringPipeline(mpm, @nospecialize(job::CompilerJob), op
     add!(mpm, AlwaysInlinerPass())
 end
 
-function buildCleanupPipeline(mpm, @nospecialize(job::CompilerJob), opt_level)
+function buildCleanupPipeline(mpm, @nospecialize(job::CompilerJob), opt_level::Int)
     # propagate `norecurse` from kernels to the functions they call, after the runtime
     # has been linked and the last inliner has run
     add!(mpm, ReversePostOrderFunctionAttrsPass())
