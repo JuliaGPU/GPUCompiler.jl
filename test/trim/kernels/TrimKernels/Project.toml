@@ -1,0 +1,10 @@
+name = "TrimKernels"
+uuid = "fe3cb9d3-5df0-45c1-8552-d67ec97c4b53"
+version = "0.1.0"
+
+[deps]
+GPUCompiler = "61eb1bfa-7361-4325-ad38-22787b887f55"
+NVPTX_LLVM_Backend_jll = "ef6e0fe3-e6ef-59c0-bde6-4989574699e0"
+
+[sources]
+GPUCompiler = {path = "../../../.."}
