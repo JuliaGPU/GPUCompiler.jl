@@ -1516,6 +1516,37 @@ end
     @test !occursin("i24", air)
 end
 
+@testset "odd-width bitreverse" begin
+    # InstCombine turns `bitreverse(x << 1)` into a reversal of an `i63`, for which there is no
+    # AIR function (use the intrinsic directly: LLVM doesn't do so on every Julia version)
+    mod = @eval module $(gensym())
+        rev63(x) = Base.llvmcall(("""
+            declare i63 @llvm.bitreverse.i63(i63)
+            define i64 @entry(i64 %x) #0 {
+              %t = trunc i64 %x to i63
+              %r = call i63 @llvm.bitreverse.i63(i63 %t)
+              %z = zext i63 %r to i64
+              ret i64 %z
+            }
+            attributes #0 = { alwaysinline }""", "entry"), UInt64, Tuple{UInt64}, x)
+        nested(x) = bitreverse(bitreverse(x) << 9)
+    end
+    @test @filecheck begin
+        @check_label "define {{.*}} @{{(julia|j)_rev63_[0-9]+}}"
+        @check_not "reverse_bits.i63"
+        @check "[[REV:%.+]] = call i64 @air.reverse_bits.i64"
+        @check "lshr i64 [[REV]], 1"
+        Metal.code_native(mod.rev63, Tuple{UInt64})
+    end
+
+    # the InstCombine that cleans up the AIR lowering can also form such calls
+    @test @filecheck begin
+        @check_label "define {{.*}} @{{(julia|j)_nested_[0-9]+}}"
+        @check_not "i55"
+        Metal.code_native(mod.nested, Tuple{UInt64})
+    end
+end
+
 @testset "boxed constant classification" begin
     JuliaContext() do ctx
         mod = LLVM.Module("boxed-constant-classification")

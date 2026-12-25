@@ -715,6 +715,8 @@ function lower_air!(@nospecialize(job::CompilerJob{MetalCompilerTarget}), mod::L
     # the AGX back-end cannot handle integers whose width is not a power of two (see
     # `legalize_odd_width_integers!`). run after the cleanups above, as InstCombine would
     # narrow the promoted operations back, but before merging the byte GEPs this introduces.
+    # that leaves calls alone, so widen the ones that need it first.
+    widen_bitreverse!(mod)
     legalize_odd_width_integers!(mod)
 
     # after the last SimplifyCFG above, which would undo it

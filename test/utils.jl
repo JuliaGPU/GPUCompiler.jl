@@ -445,6 +445,31 @@ end
         MetalCompilerTarget(; macos=v"15", metal=v"3.2", air=v"2.7")) === nothing
 end
 
+# run the widened calls on the host to check their results
+@testset "bitreverse widening of i$width" for (width, wide) in
+        ((1, 8), (7, 8), (12, 16), (24, 32), (31, 32), (33, 64), (55, 64), (63, 64))
+    ir = Context() do ctx
+        mod = parse(LLVM.Module, """
+            declare i$width @llvm.bitreverse.i$width(i$width)
+            define i64 @entry(i64 %x) {
+              %t = trunc i64 %x to i$width
+              %r = call i$width @llvm.bitreverse.i$width(i$width %t)
+              %z = zext i$width %r to i64
+              ret i64 %z
+            }""")
+        @test GPUCompiler.widen_bitreverse!(mod)
+        @test !GPUCompiler.widen_bitreverse!(mod)
+        @test verify(mod) === nothing
+        string(mod)
+    end
+    @test !occursin("@llvm.bitreverse.i$width(", ir)
+    @test occursin("@llvm.bitreverse.i$wide(", ir)
+    f = @eval x -> Base.llvmcall(($ir, "entry"), UInt64, Tuple{UInt64}, x)
+    for x in UInt64[0, 1, 2, 5, typemax(UInt64), 1 << (width - 1), rand(UInt64, 20)...]
+        @test Base.invokelatest(f, x) == bitreverse(x << (64 - width))
+    end
+end
+
 @testset "elementwise scalarization" begin
     JuliaContext() do ctx
         @dispose mod=parse(LLVM.Module, """
