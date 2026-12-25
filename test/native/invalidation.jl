@@ -109,6 +109,9 @@ end
                     GPUCompiler.check_ir!(jobs[1], errors, mod, relocs),
                  (Vector{CompilerJob}, Vector{GPUCompiler.IRError}, LLVM.Module,
                   GPUCompiler.Relocations)),
+            "check_ir" =>
+                ((jobs, mod, relocs) -> GPUCompiler.check_ir(jobs[1], mod, relocs),
+                 (Vector{CompilerJob}, LLVM.Module, GPUCompiler.Relocations)),
         ]
         function isvalid_code((f, types))
             mi = only(Base.specializations(only(methods(f, types))))
@@ -131,6 +134,8 @@ end
         Base.convert(::Type{T}, ::Foo) where {T<:Tuple} = error()
         struct Index <: Integer end
         (::Type{T})(::Index) where {T<:Union{Signed,Unsigned}} = T(1)
+        struct FakeDict{K,V} <: AbstractDict{K,V} end
+        Base.iterate(::Base.KeySet{<:Any, <:FakeDict}, state=1) = nothing
 
         invalidated = [name for (name, f) in functions if !isvalid_code(f)]
         isempty(invalidated) || println(stderr, "invalidated: ", join(invalidated, ", "))
