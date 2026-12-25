@@ -105,7 +105,7 @@ include("reflection.jl")
 include("precompile.jl")
 
 function __init__()
-    STDERR_HAS_COLOR[] = get(stderr, :color, false)
+    STDERR_HAS_COLOR[] = has_color(stderr)
     empty!(session_results_cache)
     @atomic llvmgpu_state.library = nothing
     empty!(bitcode_files)
@@ -118,9 +118,13 @@ function __init__()
     @static if ENABLE_TRACY
         Tracy.@register_tracepoints()
     end
-    register_deferred_codegen()
-    initialize_llvm()
-    mark_llvm_initialized()
+    # executables that juliac trims don't include Julia's code generator. this is only known
+    # at run time, so the code below is still part of them, and has to be trimmable.
+    if Base.libllvm_path() !== nothing
+        register_deferred_codegen()
+        initialize_llvm()
+        mark_llvm_initialized()
+    end
 end
 
 end # module

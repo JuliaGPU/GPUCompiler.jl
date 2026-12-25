@@ -151,3 +151,36 @@ jobs:
         with:
           # not uploaded, and it would recompile the package instead of using its precompiled code
           coverage: false
+
+  trim:
+    # check that applications that depend on GPUCompiler can be compiled into trimmed
+    # executables (see test/trim), which do not include Julia's code generator
+    name: Trimming - Julia ${{ matrix.version }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ['1.12', '1.13', '~1.14.0-0', 'nightly']
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Julia
+        uses: julia-actions/setup-julia@v3
+        with:
+          version: ${{ matrix.version }}
+
+      - name: Set-up cache
+        uses: julia-actions/cache@v3
+
+      - name: Install JuliaC
+        run: julia --project=test/trim/juliac -e 'using Pkg; Pkg.instantiate()'
+
+      - name: Build the executable
+        run: |
+          julia --project=test/trim/juliac -e 'using JuliaC; JuliaC.main(ARGS)' -- \
+            --output-exe trimtest --bundle "$RUNNER_TEMP/build" --trim=safe --experimental \
+            test/trim
+
+      - name: Run the executable
+        run: "$RUNNER_TEMP/build/bin/trimtest"
