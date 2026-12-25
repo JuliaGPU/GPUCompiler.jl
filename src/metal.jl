@@ -634,6 +634,8 @@ function finish_ir!(@nospecialize(job::CompilerJob{MetalCompilerTarget}), mod::L
 
         add_argument_metadata!(job, mod, entry)
 
+        add_globals_metadata!(job, mod)
+
         add_module_metadata!(job, mod)
     end
 
@@ -2422,6 +2424,69 @@ function argument_type_name(typ)
     end
 end
 
+# global metadata generation
+#
+# module metadata is used to identify global buffers that are used as kernel arguments.
+function add_globals_metadata!(@nospecialize(job::CompilerJob), mod::LLVM.Module)
+    # Iterate through arguments and create metadata for them
+    dl = mod.datalayout
+
+    i = 1
+    for gv in mod.globals
+        gv_typ = gv.global_value_type
+        (gv.constant && gv_typ isa LLVM.PointerType && gv_typ.addrspace == 3) || continue
+
+        global_infos = Metadata[]
+
+        push!(global_infos, MDString("air.global_binding"))
+        push!(global_infos, Metadata(gv))
+
+        md = Metadata[]
+
+        # argument index
+        push!(md, Metadata(ConstantInt(Int32(-1))))
+
+        push!(md, MDString("air.buffer"))
+
+        push!(md, MDString("air.location_index"))
+        push!(md, Metadata(ConstantInt(Int32(i-1))))
+
+        # XXX: unknown
+        push!(md, Metadata(ConstantInt(Int32(1))))
+
+        push!(md, MDString("air.read_write")) # TODO: Check for const array
+
+        push!(md, MDString("air.address_space"))
+        push!(md, Metadata(ConstantInt(Int32(gv_typ.addrspace))))
+
+        arg_type_name, arg_type_size = if !isopaque(gv_typ)
+            string(gv_typ.element_type), Int(LLVM.abi_size(dl, gv_typ.element_type))
+        else
+            string(gv_typ), Int(LLVM.abi_size(dl, gv_typ))
+        end
+
+        push!(md, MDString("air.arg_type_size"))
+        push!(md, Metadata(ConstantInt(Int32(arg_type_size))))
+
+        push!(md, MDString("air.arg_type_align_size"))
+        push!(md, Metadata(ConstantInt(Int32(gv.alignment))))
+
+        push!(md, MDString("air.arg_type_name"))
+        push!(md, MDString(arg_type_name))
+
+        push!(md, MDString("air.arg_name"))
+        push!(md, MDString(String(gv.name)))
+
+        push!(global_infos, MDNode(md))
+
+        push!(get!(mod.metadata, "air.global_bindings").operands, MDNode(global_infos))
+
+        i += 1
+    end
+
+    return
+end
+
 # argument metadata generation
 #
 # module metadata is used to identify buffers that are passed as kernel arguments.
@@ -2543,7 +2608,7 @@ function add_argument_metadata!(@nospecialize(job::CompilerJob), mod::LLVM.Modul
     args = classify_arguments(job, entry_ft; post_optimization=job.config.optimize)
     i = 1
     for arg in args
-        arg.idx ===  nothing && continue
+        arg.idx === nothing && continue
         if job.config.optimize
             @assert entry_ft.parameters[arg.idx] isa LLVM.PointerType
         else
