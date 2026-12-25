@@ -321,8 +321,19 @@ function check_ir(job, mod::LLVM.Module, relocs::Relocations=Relocations(); comp
     # functions that libraries of device code provide
     externals = compiled === nothing ? Set{String}() : external_functions(compiled)
     errors = check_ir!(job, IRError[], mod, relocs, explain, callers, externals)
-    unique!(errors)
     if !isempty(errors)
+        # Avoid `unique!(errors)`: `IRError` is non-concrete, so `Base.unique!` infers
+        # its seen set as `Set{<:IRError}` and pulls abstract `Set` iteration edges.
+        seen = Set{IRError}()
+        n = 0
+        for err in errors
+            if err ∉ seen
+                push!(seen, err)
+                n += 1
+                errors[n] = err
+            end
+        end
+        resize!(errors, n)
         throw(InvalidIRError(job, errors, explanations, callers))
     end
 
