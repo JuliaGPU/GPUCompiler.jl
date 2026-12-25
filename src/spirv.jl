@@ -477,6 +477,9 @@ function finish_ir!(job::CompilerJob{SPIRVCompilerTarget}, mod::LLVM.Module,
     # OpenCL's `fmin`/`fmax`, which don't order signed zeros
     lower_minimum_maximum!(mod)
 
+    # the LLVM back-end miscompiles `llvm.bitreverse` of integers that SPIR-V doesn't have
+    widen_bitreverse!(mod)
+
     # IGC drops fields when legalizing aggregates built by nested `insertvalue`s
     if job.config.target.driver === :intel
         flatten_nested_insertvalue!(mod)

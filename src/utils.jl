@@ -699,4 +699,39 @@ function scalarize_vector_calls!(select, fun::LLVM.Function)
     end
 end
 
+# InstCombine recognizes the shifts and masks of Julia's `bitreverse`, and replaces them with
+# `llvm.bitreverse` of only the bits that may be set: `bitreverse(x << 1)` reverses an `i63`.
+# Metal and LLVM's SPIR-V back-end silently return wrong bits for such widths, so reverse the
+# zero-extended value instead, and shift the result down.
+#
+# This has to run after the last InstCombine, which may form new calls. By then,
+# `lower_llvm_intrinsics!` has already renamed some of them for Metal.
+function widen_bitreverse!(mod::LLVM.Module)
+    changed = false
+    for f in collect(mod.functions)
+        m = match(r"^(llvm\.bitreverse|air\.reverse_bits)\.i\d+$", f.name)
+        m === nothing && continue
+        typ = f.function_type.return_type
+        width = LLVM.width(typ)
+        wide_width = max(8, nextpow(2, width))
+        width == wide_width && continue
+        wide_typ = LLVM.IntType(wide_width)
+
+        for call in [use.user for use in f.uses]
+            @dispose builder=IRBuilder() begin
+                position!(builder, LLVM.before(call))
+                builder.debug_location = call.debug_location
+                x = zext!(builder, only(call.arguments), wide_typ)
+                rev = call_declared!(builder, "$(m[1]).i$wide_width", wide_typ, LLVM.Value[x])
+                res = lshr!(builder, rev, ConstantInt(wide_typ, wide_width - width))
+                replace_uses!(call, trunc!(builder, res, typ))
+                erase!(call)
+            end
+        end
+        erase!(f)
+        changed = true
+    end
+    return changed
+end
+
 @public call_declared!, lower_intrinsic_calls!, scalarize_vector_calls!

@@ -854,6 +854,29 @@ end
     end
 end
 
+@testset "odd-width bitreverse" begin
+    # InstCombine turns `bitreverse(x << 1)` into a reversal of an `i63`, which SPIR-V doesn't
+    # have (use the intrinsic directly: LLVM doesn't do so on every Julia version)
+    mod = @eval module $(gensym())
+        rev63(x) = Base.llvmcall(("""
+            declare i63 @llvm.bitreverse.i63(i63)
+            define i64 @entry(i64 %x) #0 {
+              %t = trunc i64 %x to i63
+              %r = call i63 @llvm.bitreverse.i63(i63 %t)
+              %z = zext i63 %r to i64
+              ret i64 %z
+            }
+            attributes #0 = { alwaysinline }""", "entry"), UInt64, Tuple{UInt64}, x)
+        kernel(p, x) = (unsafe_store!(p, rev63(x)); return)
+    end
+    @test @filecheck begin
+        @check_not "bitreverse.i63"
+        @check "[[REV:%.+]] = call i64 @llvm.bitreverse.i64"
+        @check "lshr i64 [[REV]], 1"
+        SPIRV.code_llvm(mod.kernel, Tuple{Ptr{UInt64}, UInt64}; backend, kernel=true)
+    end
+end
+
 @testset "nested insertvalue" begin
     # Intel's graphics compiler drops fields when legalizing aggregates built by nested
     # `insertvalue`s, so these are flattened for that driver (JuliaGPU/OpenCL.jl#502)
