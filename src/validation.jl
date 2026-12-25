@@ -338,7 +338,7 @@ function check_ir!(job, errors::Vector{IRError}, mod::LLVM.Module, relocs::Reloc
     check_constants!(job, errors, mod, relocs, callers)
 
     # custom validation
-    append!(errors, validate_ir(job, mod, callers))
+    append!(errors, validate_ir(job, mod, callers)::Vector{IRError})
 
     return errors
 end

@@ -66,7 +66,8 @@ end
     # Packages extend `show(::IO, ::Type)`, which should not invalidate the compiler just
     # because it prints types in, e.g., error messages. That happens when those types are not
     # known, so compile functions that use containers of values. The same goes for other
-    # functions that packages extend, like `startswith` (Tables.jl) and `!=` (ReverseDiff.jl).
+    # functions that packages extend, like `startswith` (Tables.jl), `!=` (ReverseDiff.jl),
+    # or `convert` to tuples (which errors are).
     script = raw"""
         using GPUCompiler, LLVM
 
@@ -103,6 +104,11 @@ end
                 ((jobs, builder, names, vals) ->
                     GPUCompiler.emit_exception!(jobs[1], builder, names[1], vals[1]),
                  (Vector{CompilerJob}, LLVM.IRBuilder, Vector{Any}, Values)),
+            "check_ir!" =>
+                ((jobs, errors, mod, relocs) ->
+                    GPUCompiler.check_ir!(jobs[1], errors, mod, relocs),
+                 (Vector{CompilerJob}, Vector{GPUCompiler.IRError}, LLVM.Module,
+                  GPUCompiler.Relocations)),
         ]
         function isvalid_code((f, types))
             mi = only(Base.specializations(only(methods(f, types))))
@@ -122,6 +128,7 @@ end
         Base.show(io::IO, ::Type{Foo}) = print(io, "Foo")
         Base.startswith(::Foo, ::AbstractString) = false
         Base.:(!=)(::Foo, ::Integer) = true
+        Base.convert(::Type{T}, ::Foo) where {T<:Tuple} = error()
         struct Index <: Integer end
         (::Type{T})(::Index) where {T<:Union{Signed,Unsigned}} = T(1)
 
