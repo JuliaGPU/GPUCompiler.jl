@@ -80,19 +80,33 @@ end
 function caller_chains(f::LLVM.Function, limit::Int)
     # the paths into a function are the same however it was reached, unless a call into
     # another function on the path was left out: those are not reused. that makes walking
-    # mutually recursive functions exponential, but they are rare in device code.
+    # mutually recursive functions exponential, so the number of times functions are walked
+    # again is bounded, and paths that were not found by then are left out. every function is
+    # still walked once, so at least one path is found if there is any.
     memo = Dict{LLVM.Function,Tuple{Vector{StackTraces.StackTrace},Bool}}()
     active = Set{LLVM.Function}()
-    return first(caller_chains!(memo, active, f, limit))
+    walked = Set{LLVM.Function}()
+    revisits = Ref(MAX_CALLER_REVISITS)
+    return first(caller_chains!(memo, active, walked, revisits, f, limit))
 end
+
+# (walks that hit this take time proportional to it, for every error)
+const MAX_CALLER_REVISITS = 1_000
 
 # returns the paths, whether a recursive call was left out, and whether `f` is called at all
 function caller_chains!(memo::Dict{LLVM.Function,Tuple{Vector{StackTraces.StackTrace},Bool}},
-                        active::Set{LLVM.Function}, f::LLVM.Function, limit::Int)
+                        active::Set{LLVM.Function}, walked::Set{LLVM.Function},
+                        revisits::Ref{Int}, f::LLVM.Function, limit::Int)
     if haskey(memo, f)
         result, called = memo[f]
         return result, false, called
     end
+    if f in walked
+        # (like a recursive call, a walk that is not made leaves paths out)
+        revisits[] == 0 && return StackTraces.StackTrace[], true, true
+        revisits[] -= 1
+    end
+    push!(walked, f)
     push!(active, f)
     result = StackTraces.StackTrace[]
     cut = called = false
@@ -109,7 +123,8 @@ function caller_chains!(memo::Dict{LLVM.Function,Tuple{Vector{StackTraces.StackT
             continue
         end
         frames = push_frames!(StackTraces.StackFrame[], loc)
-        outer, outer_cut, outer_called = caller_chains!(memo, active, caller, limit)
+        outer, outer_cut, outer_called = caller_chains!(memo, active, walked, revisits,
+                                                       caller, limit)
         cut |= outer_cut
         if !outer_called
             push!(result, frames)

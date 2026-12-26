@@ -3608,6 +3608,25 @@ end
                                 [(:b, line(mod.b)), (:c, line(mod.c)), (:a, line(mod.a)),
                                  (:kernel, line(mod.kernel) + 1)]]
 
+    # a call back to the top of a long row of functions does not take exponential time
+    mod = @eval module $(gensym()) end
+    n = 30
+    row(i) = Symbol(:row, i)
+    @eval mod @noinline $(row(n))(x) =
+        x > 1e6 ? $(row(1))(x - 1)::Float64 : Base.inferencebarrier(sin)(x)::Float64
+    for i in (n - 1):-1:1
+        @eval mod @noinline function $(row(i))(x)
+            a = $(row(i + 1))(x)
+            b = $(row(i + 1))(x + 1)
+            return a + b
+        end
+    end
+    @eval mod kernel(p, x) = (unsafe_store!(p, $(row(1))(x)); nothing)
+    err, error = dynamic_call_error(mod.kernel)
+    found = paths(err, error)
+    @test !isempty(found)
+    @test all(path -> first.(path) == [[row(i) for i in n-1:-1:1]; :kernel], found)
+
     # only a few paths are kept, and fewer are shown
     mod = @eval module $(gensym())
         @noinline helper(x) = Base.inferencebarrier(sin)(x)::Float64
