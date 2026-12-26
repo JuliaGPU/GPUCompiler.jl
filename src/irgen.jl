@@ -78,8 +78,10 @@ function irgen(@nospecialize(job::CompilerJob))
     if !isempty(renamed)
         for (mi, entry) in compiled
             # `func` and `specfunc` are `nothing` for a function that wasn't emitted
-            compiled[mi] = (; entry..., func = get(renamed, entry.func, entry.func),
-                              specfunc = get(renamed, entry.specfunc, entry.specfunc))
+            compiled[mi] = (; ci = entry.ci,
+                              func = get(renamed, entry.func, entry.func),
+                              specfunc = get(renamed, entry.specfunc, entry.specfunc),
+                              src = entry.src)
         end
     end
 
@@ -94,15 +96,16 @@ function irgen(@nospecialize(job::CompilerJob))
     elseif job.config.kernel
         entry.name = mangle_sig(job.source.specTypes)
     end
+    src_entry = compiled[job.source]
     if job.config.entry_abi === :specfunc
-        func = compiled[job.source].func
+        func = src_entry.func
         specfunc = entry.name
     else
         func = entry.name
-        specfunc = compiled[job.source].specfunc
+        specfunc = src_entry.specfunc
     end
 
-    compiled[job.source] = (; compiled[job.source]..., func, specfunc)
+    compiled[job.source] = (; ci = src_entry.ci, func, specfunc, src = src_entry.src)
 
     # minimal required optimization
     @tracepoint "rewrite" begin
@@ -708,7 +711,7 @@ deserves_argbox(T) = !deserves_stack(T)
 deserves_retbox(T) = deserves_argbox(T)
 function deserves_sret(T, llvmT)
     @assert isa(T,DataType)
-    sizeof(T) > sizeof(Ptr{Cvoid}) && !isa(llvmT, LLVM.FloatingPointType) && !isa(llvmT, LLVM.VectorType)
+    Core.sizeof(T) > Core.sizeof(Ptr{Cvoid}) && !isa(llvmT, LLVM.FloatingPointType) && !isa(llvmT, LLVM.VectorType)
 end
 
 

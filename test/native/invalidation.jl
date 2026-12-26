@@ -109,7 +109,14 @@ end
                     GPUCompiler.check_ir!(jobs[1], errors, mod, relocs),
                  (Vector{CompilerJob}, Vector{GPUCompiler.IRError}, LLVM.Module,
                   GPUCompiler.Relocations)),
+            "optimization_option" =>
+                ((jobs,) -> GPUCompiler.optimization_option(jobs[1], :fp16, :auto),
+                 (Vector{CompilerJob},)),
+            "deserves_sret" =>
+                ((types, llvmts) -> GPUCompiler.deserves_sret(types[1], llvmts[1]),
+                 (Vector{DataType}, Vector{LLVM.LLVMType})),
         ]
+        irgen_fn = ((jobs,) -> GPUCompiler.irgen(jobs[1]), (Vector{CompilerJob},))
         function isvalid_code((f, types))
             mi = only(Base.specializations(only(methods(f, types))))
             isdefined(mi, :cache) || return false
@@ -120,19 +127,25 @@ end
             end
             return true
         end
-        for (name, (f, types)) in functions
+        for (name, (f, types)) in [functions; "irgen" => irgen_fn]
             precompile(f, types) && isvalid_code((f, types)) || error("$name does not compile")
         end
+
+        struct FakeMap end
+        Base.merge(::FakeMap, others...) = FakeMap()
+        irgen_valid_after_merge = isvalid_code(irgen_fn)
 
         struct Foo end
         Base.show(io::IO, ::Type{Foo}) = print(io, "Foo")
         Base.startswith(::Foo, ::AbstractString) = false
         Base.:(!=)(::Foo, ::Integer) = true
         Base.convert(::Type{T}, ::Foo) where {T<:Tuple} = error()
+        Base.sizeof(::Type{Foo}) = 8
         struct Index <: Integer end
         (::Type{T})(::Index) where {T<:Union{Signed,Unsigned}} = T(1)
 
         invalidated = [name for (name, f) in functions if !isvalid_code(f)]
+        irgen_valid_after_merge || push!(invalidated, "irgen (after merge)")
         isempty(invalidated) || println(stderr, "invalidated: ", join(invalidated, ", "))
         exit(isempty(invalidated) ? 0 : 1)
         """
