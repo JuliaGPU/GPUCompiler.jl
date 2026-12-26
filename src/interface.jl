@@ -587,8 +587,13 @@ optimization_options(@nospecialize(target::AbstractCompilerTarget)) = (;)
 # The value of optimization option `key` for `job`, or `default` if neither the job nor its
 # target sets it.
 function optimization_option(@nospecialize(job::CompilerJob), key::Symbol, default)
-    options = merge(optimization_options(job.config.target), optimization_options(job))
-    return get(options, key, default)
+    # Look up directly on the `NamedTuple`s instead of calling `merge`: the options
+    # returned by `optimization_options` aren't concretely typed for an abstract
+    # `CompilerJob`, so `merge` pulls edges that packages like DataStructures.jl invalidate.
+    job_options = optimization_options(job)::NamedTuple
+    isdefined(job_options, key) && return getfield(job_options, key)
+    target_options = optimization_options(job.config.target)::NamedTuple
+    return isdefined(target_options, key) ? getfield(target_options, key) : default
 end
 
 # Is it legal to run vectorization passes on this target
