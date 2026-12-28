@@ -1,5 +1,5 @@
 # (with the llvmgpu toolchain, libLLVMGPU generates the code)
-if llvmgpu || :AMDGPU in LLVM.backends()
+if llvmgpu || (:AMDGPU in LLVM.backends() && AMDGPU_LLVM_Backend_jll.is_available())
 
 # the back-ends to test. the llvmgpu toolchain only supports :external, whose code
 # libLLVMGPU generates.
@@ -1103,4 +1103,6 @@ end
 end
 
 end
-end # llvmgpu || :AMDGPU in LLVM.backends()
+else
+    @test_skip "requires AMDGPU_LLVM_Backend_jll and an LLVM with the AMDGPU back-end"
+end

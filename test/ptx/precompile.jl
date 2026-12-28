@@ -1,3 +1,6 @@
+# these test that package images keep device code, which needs the integrated cache
+if VERSION >= v"1.11"
+
 precompile_test_harness("Inference caching") do load_path
     # Write out the PTX test helpers as a micro package
     create_standalone(load_path, "PTXCompiler", "ptx.jl")
@@ -72,3 +75,7 @@ precompile_test_harness("Inference caching") do load_path
         end
     end
 end
+
+else
+    @test_skip "requires Julia 1.11"
+end # VERSION >= v"1.11"

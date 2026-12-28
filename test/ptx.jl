@@ -1,6 +1,9 @@
 for backend in (:nvptx, :nvvm)
-if backend === :nvvm && !PTX.nvvm_available()
-    @warn "libNVVM from CUDA 13.5+ not available; skipping PTX tests with the NVVM back-end"
+if backend === :nvptx && !NVPTX_LLVM_Backend_jll.is_available()
+    @test_skip "requires NVPTX_LLVM_Backend_jll"
+    continue
+elseif backend === :nvvm && !PTX.nvvm_available()
+    @test_skip "requires libNVVM from CUDA 13.5+"
     continue
 end
 @testset "$backend" begin

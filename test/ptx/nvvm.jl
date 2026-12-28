@@ -8,7 +8,7 @@ if NVVM.is_available() && NVVM.toolkit_version() < v"13.5"
 end
 
 if !PTX.nvvm_available()
-    @warn "libNVVM from CUDA 13.5+ not available; skipping NVVM tests"
+    @test_skip "requires libNVVM from CUDA 13.5+"
 else
 
 mod = @eval module $(gensym())
