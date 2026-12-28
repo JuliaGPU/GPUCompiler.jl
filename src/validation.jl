@@ -321,9 +321,10 @@ function check_ir(job, mod::LLVM.Module, relocs::Relocations=Relocations(); comp
     # functions that libraries of device code provide
     externals = compiled === nothing ? Set{String}() : external_functions(compiled)
     errors = check_ir!(job, IRError[], mod, relocs, explain, callers, externals)
-    unique!(errors)
     if !isempty(errors)
-        throw(InvalidIRError(job, errors, explanations, callers))
+        # not `unique!`, which infers as using an abstract `Set` because `IRError` is not
+        # concrete, and is then invalidated by packages that extend `iterate(::Base.KeySet)`
+        throw(InvalidIRError(job, unique(errors), explanations, callers))
     end
 
     return
