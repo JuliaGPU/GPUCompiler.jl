@@ -8,17 +8,34 @@
 # padding bytes of `{i32, i8}` as one `i24`, or assembling a 7-byte alloca in an `i56`.
 #
 # Legalize them like SelectionDAG's type legalizer does for other back-ends: promote every
-# odd-width value to the next power of two, leaving its upper bits undefined, and split loads
-# and stores into power-of-two pieces. Operations whose result depends on the upper bits
-# (right shifts, division, comparisons and extensions) first clear or sign-fill them. Uses
-# that are not legalized (e.g., calls) get the value truncated back, and odd-width values
-# that are not legalized (e.g., call results) are extended where they are defined.
+# odd-width value to the next power of two (and at least a byte), leaving its upper bits
+# undefined, and split loads and stores into power-of-two pieces, even volatile ones.
+# Operations whose result depends on the upper bits (right shifts, division, comparisons and
+# extensions) first clear or sign-fill them. Uses that are not legalized (e.g., calls) get the
+# value truncated back, and odd-width values that are not legalized (e.g., call results) are
+# extended where they are defined.
+#
+# InstCombine forms odd-width reversals too: it recognizes the shifts and masks of Julia's
+# `bitreverse`, or of a hand-written byte swap, and replaces them with an intrinsic on only the
+# bits that may be set, so `bitreverse(x << 1)` reverses an `i63`. The AGX back-end crashes on
+# those or returns wrong bits. Reverse the promoted value, and shift the result down.
 #
 # This has to run after the last InstCombine, which narrows promoted operations back.
 
 is_odd_width(T::LLVMType) =
-    T isa LLVM.IntegerType && 8 < LLVM.width(T) && !ispow2(LLVM.width(T))
-promoted_type(T::LLVM.IntegerType) = LLVM.IntType(nextpow(2, LLVM.width(T)))
+    T isa LLVM.IntegerType && LLVM.width(T) != 1 &&
+    (LLVM.width(T) < 8 || !ispow2(LLVM.width(T)))
+promoted_type(T::LLVM.IntegerType) = LLVM.IntType(max(8, nextpow(2, LLVM.width(T))))
+
+# the name of the bit or byte reversal that `inst` calls, without its type suffix
+function called_reversal(inst::LLVM.Instruction)
+    inst isa LLVM.CallInst || return nothing
+    callee = inst.called_function
+    callee === nothing && return nothing
+    # `lower_llvm_intrinsics!` has already renamed bit reversals for Metal
+    m = match(r"^(llvm\.bitreverse|llvm\.bswap|air\.reverse_bits)\.i\d+$", callee.name)
+    return m === nothing ? nothing : String(m[1])
+end
 
 function legalize_odd_width_integers!(mod::LLVM.Module)
     changed = false
@@ -188,6 +205,13 @@ function legalize_odd_width_integers!(f::LLVM.Function)
                 return LLVM.freeze!(builder, promote(ops[1]))
             elseif op in (LLVM.API.LLVMZExt, LLVM.API.LLVMSExt, LLVM.API.LLVMTrunc)
                 return legalize_conversion(op, ops[1], W)
+            end
+            reversal = called_reversal(inst)
+            if reversal !== nothing
+                # (this shifts out the undefined upper bits, which are now the lower ones)
+                val = call_declared!(builder, "$reversal.$(type_suffix(W))", W,
+                                     LLVM.Value[promote(ops[1])])
+                return lshr!(builder, val, ConstantInt(W, LLVM.width(W) - LLVM.width(T)))
             end
             return nothing
         end
