@@ -63,6 +63,10 @@ Base.@kwdef struct MetalCompilerTarget <: AbstractCompilerTarget
     # (see `metal_atomic_action`); when unknown, those workarounds apply.
     apple_family::Union{Nothing,Int} = nothing
 
+    # the LLVM toolchain that optimizes the code, `:julia` or `:llvmgpu`
+    # (see src/toolchain.jl). the user's `toolchain` preference overrides this.
+    toolchain::Symbol = :julia
+
     # optional threadgroup size properties, matching the MSL `required_threads_per_threadgroup`
     # (here called `minthreads`, as for PTX) and `max_total_threads_per_threadgroup` attributes
     minthreads::Union{Nothing,Int,NTuple{<:Any,Int}} = nothing
@@ -79,6 +83,7 @@ function Base.hash(target::MetalCompilerTarget, h::UInt)
     h = hash(target.metal, h)
     h = hash(target.fastmath, h)
     h = hash(target.apple_family, h)
+    h = hash(target.toolchain, h)
     h = hash(target.minthreads, h)
     h = hash(target.maxthreads, h)
 end
@@ -94,7 +99,7 @@ source_code(target::MetalCompilerTarget) = "llvm"
 # Metal is not supported by our LLVM builds, so we can't get a target machine
 llvm_machine(::MetalCompilerTarget) = nothing
 
-llvm_library(::MetalCompilerTarget) = toolchain_library()
+llvm_library(target::MetalCompilerTarget) = toolchain_library(target.toolchain)
 
 # Apple's compiler generates code from the AIR
 backend_llvm_version(::MetalCompilerTarget) = nothing

@@ -91,7 +91,18 @@ name of a back-end to select or skip only those tests, e.g., `[only llvmgpu]`.
 
 By default, GPUCompiler optimizes code with the LLVM that ships with Julia. The experimental
 `llvmgpu` toolchain uses libLLVMGPU instead, a newer LLVM that is the same on every version
-of Julia. Select it with a preference, and restart Julia:
+of Julia. Back-ends can select it for their users by setting the `toolchain` field of their
+target:
+
+```julia
+PTXCompilerTarget(; cap=v"8.0", toolchain=:llvmgpu)
+```
+
+This is ignored on AArch64 Linux with Julia 1.12 up to 1.13.4, where the toolchain triggers a
+bug in Julia.
+
+Users can select a toolchain with a preference, `"llvmgpu"` or `"julia"`, which overrides the
+choice of every back-end. Restart Julia after setting it:
 
 ```julia
 using Preferences, GPUCompiler
@@ -104,7 +115,8 @@ linked, it moves to libLLVMGPU, which optimizes it using
 generates machine code. libNVVM, the Khronos SPIR-V translator and Metal still generate their
 own code, from the IR that libLLVMGPU optimized. Code for other targets, like the host, stays
 with Julia's LLVM. A target defined in another package can move too, by defining
-`GPUCompiler.llvm_library(::MyTarget) = GPUCompiler.toolchain_library()`.
+`GPUCompiler.llvm_library(::MyTarget) = GPUCompiler.toolchain_library()`, or
+`toolchain_library(:llvmgpu)` to do so by default.
 
 IR can only be used with the LLVM library it belongs to, by activating its context. The
 do-block form of `compile` does so for either toolchain:

@@ -1,7 +1,7 @@
 # whether GPUCompiler uses the `llvmgpu` toolchain (see src/toolchain.jl), selected by its
 # `toolchain` preference: top-level jobs of every target but the host are optimized with
 # libLLVMGPU, using JuliaIR.jl's ports of Julia's passes, so their IR differs in places
-const llvmgpu = GPUCompiler.TOOLCHAIN === :llvmgpu
+const llvmgpu = GPUCompiler.toolchain_preference === :llvmgpu
 
 # whether the IR of top-level GPU jobs uses typed pointers, for conditional FileCheck checks:
 # with the llvmgpu toolchain, it belongs to libLLVMGPU, which only supports opaque pointers

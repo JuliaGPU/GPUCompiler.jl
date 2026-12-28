@@ -22,6 +22,10 @@ Base.@kwdef struct PTXCompilerTarget <: AbstractCompilerTarget
     #   :arch     ('a' suffix)  - locked to one exact CC; unlocks all arch-accel intrinsics
     feature_set::Symbol = :baseline
 
+    # the LLVM toolchain that optimizes the code and generates machine code, `:julia` or
+    # `:llvmgpu` (see src/toolchain.jl). the user's `toolchain` preference overrides this.
+    toolchain::Symbol = :julia
+
     # the back-end generating PTX from the optimized LLVM IR:
     #   :nvptx  - LLVM's NVPTX back-end
     #   :nvvm   - NVIDIA's libNVVM from CUDA 13.5 or later, through NVVM.jl, which has to
@@ -73,6 +77,7 @@ function Base.hash(target::PTXCompilerTarget, h::UInt)
     h = hash(target.cap, h)
     h = hash(target.ptx, h)
     h = hash(target.feature_set, h)
+    h = hash(target.toolchain, h)
     h = hash(target.backend, h)
 
     h = hash(target.debuginfo, h)
@@ -103,7 +108,7 @@ source_code(target::PTXCompilerTarget) = "ptx"
 llvm_triple(target::PTXCompilerTarget) = Int===Int64 ? "nvptx64-nvidia-cuda" : "nvptx-nvidia-cuda"
 
 
-llvm_library(::PTXCompilerTarget) = toolchain_library()
+llvm_library(target::PTXCompilerTarget) = toolchain_library(target.toolchain)
 
 function llvm_machine(target::PTXCompilerTarget)
     if is_llvmgpu()
@@ -156,7 +161,7 @@ end
 function backend_llvm_version(target::PTXCompilerTarget)
     target.backend === :nvvm && return nothing
     # (without the back-end, `mcgen` reports a clearer error)
-    if TOOLCHAIN === :julia &&
+    if select_toolchain(target.toolchain) === :julia &&
        isavailable(NVPTX_LLVM_Backend_jll) && Base.invokelatest(NVPTX_LLVM_Backend_jll.is_available)
         return llvm_version(ExternalBackend(NVPTX_LLVM_Backend_jll.libnvptx, "NVPTX"))
     end

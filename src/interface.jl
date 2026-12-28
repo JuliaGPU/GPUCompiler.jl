@@ -67,20 +67,22 @@ generator emits IR into Julia's LLVM, from where the module moves to this librar
 linking.
 
 This is Julia's LLVM by default. GPUCompiler's own GPU targets return
-[`GPUCompiler.toolchain_library()`](@ref toolchain_library), and other targets can do the
-same; other libraries are not supported. A target that forwards `llvm_datalayout` or
+[`GPUCompiler.toolchain_library(target.toolchain)`](@ref toolchain_library), and other
+targets can call that function too; other libraries are not supported. A target that forwards `llvm_datalayout` or
 `llvm_machine` to another target should forward this function as well.
 """
 llvm_library(@nospecialize(target::AbstractCompilerTarget)) = julia_library
 @public llvm_library
 
 """
-    toolchain_library()::LLVM.Library
+    toolchain_library(toolchain::Symbol=:julia)::LLVM.Library
 
-The LLVM library that the selected toolchain optimizes GPU code with: libLLVMGPU with the
-`llvmgpu` toolchain, and Julia's LLVM otherwise. See [`llvm_library`](@ref).
+The LLVM library that `toolchain` optimizes GPU code with: libLLVMGPU for `:llvmgpu`, and
+Julia's LLVM for `:julia`. The user's `toolchain` preference, if set, overrides the argument.
+See [`llvm_library`](@ref).
 """
-toolchain_library() = TOOLCHAIN === :llvmgpu ? llvmgpu_library() : julia_library
+toolchain_library(toolchain::Symbol=:julia) =
+    select_toolchain(toolchain) === :llvmgpu ? llvmgpu_library() : julia_library
 @public toolchain_library
 
 """
