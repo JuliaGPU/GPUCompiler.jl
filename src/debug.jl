@@ -35,7 +35,9 @@ function trace!(bt, inst::LLVM.Instruction)
             # figure out the call sites of this instruction
             call_sites = unique(callers) do call
                 # there could be multiple calls, originating from the same source location
-                call.user.debug_location
+                # (typed, so that `unique` doesn't use an abstract `Set`, whose iteration
+                # packages like DataStructures.jl invalidate)
+                call.user.debug_location::LLVM.DILocation
             end
 
             if length(call_sites) > 1

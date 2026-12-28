@@ -126,6 +126,8 @@ end
             "deserves_sret" =>
                 ((types, llvmts) -> GPUCompiler.deserves_sret(types[1], llvmts[1]),
                  (Vector{DataType}, Vector{LLVM.LLVMType})),
+            "backtrace" =>
+                (call -> GPUCompiler.backtrace(call), (LLVM.CallInst,)),
         ]
         # tested separately, as Julia's compiler, which this calls, depends on the other
         # functions that are extended below
