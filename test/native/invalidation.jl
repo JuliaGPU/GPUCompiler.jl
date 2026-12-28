@@ -133,10 +133,31 @@ end
         (::Type{T})(::Index) where {T<:Union{Signed,Unsigned}} = T(1)
 
         invalidated = [name for (name, f) in functions if !isvalid_code(f)]
+
+        # On Julia 1.12 and 1.13, `>=` methods also invalidate this code in other ways.
+        if VERSION >= v"1.14-"
+            # Compile this one now, as the methods above also invalidate it.
+            legalize = ((jobs, method, mod, relocs, opt_levels) ->
+                            GPUCompiler.legalize_library_function(jobs[1], method, mod, relocs,
+                                                                  opt_levels[1]),
+                        (Vector{CompilerJob}, GPUCompiler.DeviceLibraryMethod, LLVM.Module,
+                         GPUCompiler.Relocations, Vector{Any}))
+            precompile(legalize...) && isvalid_code(legalize) ||
+                error("legalize_library_function does not compile")
+            Base.:(>=)(::Foo, ::Integer) = false
+            isvalid_code(legalize) || push!(invalidated, "legalize_library_function")
+        end
+
         isempty(invalidated) || println(stderr, "invalidated: ", join(invalidated, ", "))
         exit(isempty(invalidated) ? 0 : 1)
         """
     cmd = `$(Base.julia_cmd()) --code-coverage=none --startup-file=no
            --project=$(Base.active_project()) -e $script`
     @test success(pipeline(cmd; stdout, stderr))
+end
+
+@testset "compiled library functions are inferred" begin
+    types = (CompilerJob, GPUCompiler.DeviceLibraryMethod)
+    @test only(Base.return_types(GPUCompiler.compile_library_function, types)) ===
+          Tuple{LLVM.Module, GPUCompiler.Relocations}
 end
