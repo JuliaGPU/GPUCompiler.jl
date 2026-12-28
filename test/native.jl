@@ -1710,7 +1710,7 @@ end
             ret void
             """, Nothing, Tuple{})
     end
-    @test @filecheck implicit_check_not=["subgroup", "workgroup", "device", "agent"] begin
+    @test @filecheck implicit_check_not=["syncscope"] begin
         @check_label "define void @{{(julia|j)_kernel[0-9_]*}}"
         @check "fence syncscope(\"singlethread\") seq_cst"
         @check "fence seq_cst"
