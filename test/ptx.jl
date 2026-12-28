@@ -77,6 +77,46 @@ end
     end
 end
 
+@testset "membership of a tuple" begin
+    # inference evaluates this, so that a branch that isn't taken doesn't have to compile
+    mod = @eval module $(gensym())
+        only_for_size_4(::Val{4}) = 1
+        function kernel(p::Core.LLVMPtr{T,1}, n) where {T}
+            for i in 1:n
+                if sizeof(T) in (4, 8, 16) || T in (Float32, Float64)
+                    only_for_size_4(Val(sizeof(T)))
+                end
+                unsafe_store!(p, unsafe_load(p, i))
+            end
+            return
+        end
+        folded() = Val((2 in (4, 8, 16), 8 in (4, 8, 16), Int in (Int, Float32), 1 in (),
+                        :a in (:a, :b)))
+
+        # long tuples aren't unrolled
+        long(p, x) = (unsafe_store!(p, x in $(Tuple(1:3:192))); nothing)
+
+        # methods for other types still apply
+        struct Needle end
+        Base.in(::Needle, ::Tuple{Int}) = true
+        custom() = Val(Needle() in (1,))
+    end
+    job, _ = PTX.create_job(mod.kernel, Tuple{Core.LLVMPtr{Float16,1}, Int}; backend, kernel=true)
+    asm = GPUCompiler.compile((asm, meta) -> asm, :asm, job)
+    @test occursin(".visible .entry", asm)
+
+    job, _ = PTX.create_job(mod.folded, Tuple{}; backend)
+    @test only(GPUCompiler.code_typed(job))[2] ===
+          Val{(false, true, true, false, true)}
+    job, _ = PTX.create_job(mod.custom, Tuple{}; backend)
+    @test only(GPUCompiler.code_typed(job))[2] === Val{true}
+
+    job, _ = PTX.create_job(mod.long, Tuple{Core.LLVMPtr{Bool,1}, Int}; backend, kernel=true)
+    @test length(only(GPUCompiler.code_typed(job))[1].code) < 100
+    asm = GPUCompiler.compile((asm, meta) -> asm, :asm, job)
+    @test occursin(".visible .entry", asm)
+end
+
 @testset "exception sites" begin
     mod = @eval module $(gensym())
         import ..GPUCompiler

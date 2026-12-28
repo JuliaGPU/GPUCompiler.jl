@@ -168,6 +168,35 @@ for CPU code), so code compiled that way behaves as if it were compiled by Julia
 Base.Experimental.@MethodTable(SHARED_METHOD_TABLE)
 @public SHARED_METHOD_TABLE
 
+# On Julia 1.10, `in(x, ::Tuple)` is a loop that inference doesn't evaluate, so with e.g.
+# `sizeof(T) in (4, 8)` it's up to LLVM to remove the branch that isn't taken. That matters on
+# GPUs, where code that is never executed can still fail to compile (e.g. a dynamic call), but
+# from version 17 on, LLVM often doesn't unroll the loop: `JumpThreadingPass`, which exposes
+# its trip count, does nothing for GPUs. So use the definition from Julia 1.12, which inference
+# unrolls (JuliaLang/julia#54026).
+#
+# An overlay hides every method of Base's table that it covers, so only do this for types that
+# aren't expected to have methods of their own.
+@static if VERSION < v"1.11-"
+    const TupleElement = Union{Number,AbstractChar,Type}
+    Base.Experimental.@overlay SHARED_METHOD_TABLE Base.in(x::TupleElement, itr::Tuple{Vararg{TupleElement}}) =
+        in_tuple(x, itr, false)
+
+    function in_tuple(x, @nospecialize(itr::Tuple), anymissing::Bool)
+        @inline
+        isempty(itr) && return anymissing ? missing : false
+        v = (itr[1] == x)
+        if ismissing(v)
+            anymissing = true
+        elseif v
+            return true
+        end
+        return in_tuple(x, Base.tail(itr), anymissing)
+    end
+    # like Base, don't unroll long tuples
+    in_tuple(x, itr::Base.Any32, ::Bool) = invoke(in, Tuple{Any,Any}, x, itr)
+end
+
 # Priority-lookup method table. On 1.11+ we re-export CompilerCaching's; the 1.10 copy
 # (with the older `MethodMatchResult`-returning `findall` signature) lives in deprecated.jl.
 @static if HAS_INTEGRATED_CACHE
