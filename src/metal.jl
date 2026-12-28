@@ -1815,7 +1815,7 @@ function add_byref_parameter_attributes!(@nospecialize(job::CompilerJob), f::LLV
         # argument is bound as its address word
         T = arg.cc == MUT_REF ? UInt : arg.typ
         attrs = f.parameter_attributes[arg.idx]
-        push!(attrs, EnumAttribute("dereferenceable", sizeof(T)::Int))
+        push!(attrs, EnumAttribute("dereferenceable", Core.sizeof(T)::Int))
         only_read_through(param) && push!(attrs, EnumAttribute("readonly"))
     end
     return
@@ -2442,7 +2442,7 @@ function msl_scalar_name(@nospecialize(T))
     name = get(msl_scalar_names, T, nothing)
     name === nothing || return name
     # Core.BFloat16 on Julia 1.11+, BFloat16s.BFloat16 before that
-    T isa DataType && isprimitivetype(T) && nameof(T) === :BFloat16 && sizeof(T) == 2 &&
+    T isa DataType && isprimitivetype(T) && nameof(T) === :BFloat16 && Core.sizeof(T) == 2 &&
         return "bfloat"
     return nothing
 end
@@ -2508,7 +2508,7 @@ function msl_struct_type_info(@nospecialize(T))
         FT = fieldtype(T, i)
         # inline unions have no MSL equivalent; ghost fields take no space
         FT isa DataType || continue
-        sizeof(FT) > 0 || continue
+        Core.sizeof(FT) > 0 || continue
 
         # homogeneous tuples are laid out like MSL arrays
         elt, count = FT, 0
@@ -2523,7 +2523,7 @@ function msl_struct_type_info(@nospecialize(T))
             push!(info, nested)
         end
         push!(info, Metadata(ConstantInt(Int32(fieldoffset(T, i)))))
-        push!(info, Metadata(ConstantInt(Int32(sizeof(elt)::Int))))
+        push!(info, Metadata(ConstantInt(Int32(Core.sizeof(elt)::Int))))
         push!(info, Metadata(ConstantInt(Int32(count))))
         push!(info, MDString(msl_type_name(elt)))
         push!(info, MDString(string(fieldname(T, i))))
@@ -2580,7 +2580,7 @@ function add_argument_metadata!(@nospecialize(job::CompilerJob), mod::LLVM.Modul
 
         if by_reference
             push!(md, MDString("air.buffer_size"))
-            push!(md, Metadata(ConstantInt(Int32(sizeof(arg_type)::Int))))
+            push!(md, Metadata(ConstantInt(Int32(Core.sizeof(arg_type)::Int))))
         end
 
         push!(md, MDString("air.location_index"))
@@ -2604,7 +2604,7 @@ function add_argument_metadata!(@nospecialize(job::CompilerJob), mod::LLVM.Modul
         end
 
         push!(md, MDString("air.arg_type_size"))
-        push!(md, Metadata(ConstantInt(Int32(sizeof(arg_type)::Int))))
+        push!(md, Metadata(ConstantInt(Int32(Core.sizeof(arg_type)::Int))))
 
         push!(md, MDString("air.arg_type_align_size"))
         push!(md, Metadata(ConstantInt(Int32(Base.datatype_alignment(arg_type)::Int))))

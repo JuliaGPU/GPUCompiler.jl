@@ -1339,6 +1339,29 @@ end
     end
 end
 
+@testset "arguments of types that extend `sizeof`" begin
+    mod = @eval module $(gensym())
+        struct Pair
+            a::Int64
+            b::Int64
+        end
+        struct Outer
+            pair::Pair
+            c::Int64
+        end
+        Base.sizeof(::Type{Pair}) = 0
+        Base.sizeof(::Type{Outer}) = 0
+        kernel(ptr, x) = (unsafe_store!(ptr, x.pair.a + x.pair.b + x.c); return)
+    end
+    ir = sprint(io -> Metal.code_llvm(io, mod.kernel, (Core.LLVMPtr{Int64,1}, mod.Outer);
+                                      dump_module=true, kernel=true))
+    @test occursin("dereferenceable(24)", ir)
+    @test occursin("!\"air.buffer_size\", i32 24", ir)
+    @test occursin("!\"air.arg_type_size\", i32 24", ir)
+    # offset, size and count of the field
+    @test occursin("i32 0, i32 16, i32 0, !\"Pair\"", ir)
+end
+
 @testset "identity kernel arguments" begin
     # A boxed argument that gets past `check_invocation` has no fields, so it can only be used
     # by identity (`sym === :foo`, whose comparison target is itself a relocation). Metal cannot

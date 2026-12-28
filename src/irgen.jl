@@ -1697,7 +1697,7 @@ function alloca_value(@nospecialize(T), N::Int, AS::Int)
         error("GPUCompiler.alloca only supports `isbits` element types, got $T")
     N >= 0 || throw(ArgumentError("GPUCompiler.alloca count must be non-negative, got $N"))
 
-    bytes = sizeof(T) * N
+    bytes = Core.sizeof(T) * N
     align = Base.datatype_alignment(T)
 
     # a zero-byte allocation has no storage to point at; hand back a null pointer rather than
