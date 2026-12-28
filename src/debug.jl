@@ -76,8 +76,9 @@ end
 # call into the function containing it, and so on, innermost first. A path ends at a function
 # without calls that have debug information. Calls back into a function already on the path
 # are left out, so recursion is not followed. Paths that show the same frames are listed once,
-# and at most `limit` of them, in source order.
-function caller_chains(f::LLVM.Function, limit::Int)
+# and at most `limit` of them, in source order. Also returns whether the walk was completed;
+# if not, there may be other paths.
+function caller_chains(f::LLVM.Function, limit::Int; max_revisits::Int=MAX_CALLER_REVISITS)
     # the paths into a function are the same however it was reached, unless a call into
     # another function on the path was left out: those are not reused. that makes walking
     # mutually recursive functions exponential, so the number of times functions are walked
@@ -86,8 +87,9 @@ function caller_chains(f::LLVM.Function, limit::Int)
     memo = Dict{LLVM.Function,Tuple{Vector{StackTraces.StackTrace},Bool}}()
     active = Set{LLVM.Function}()
     walked = Set{LLVM.Function}()
-    revisits = Ref(MAX_CALLER_REVISITS)
-    return first(caller_chains!(memo, active, walked, revisits, f, limit))
+    revisits = Ref(max_revisits)
+    chains, _, _ = caller_chains!(memo, active, walked, revisits, f, limit)
+    return chains, revisits[] >= 0
 end
 
 # (walks that hit this take time proportional to it, for every error)
@@ -102,9 +104,10 @@ function caller_chains!(memo::Dict{LLVM.Function,Tuple{Vector{StackTraces.StackT
         return result, false, called
     end
     if f in walked
-        # (like a recursive call, a walk that is not made leaves paths out)
-        revisits[] == 0 && return StackTraces.StackTrace[], true, true
-        revisits[] -= 1
+        # (like a recursive call, a walk that is not made leaves paths out. the count then
+        # goes negative, which `caller_chains` checks for)
+        revisits[] < 0 || (revisits[] -= 1)
+        revisits[] < 0 && return StackTraces.StackTrace[], true, true
     end
     push!(walked, f)
     push!(active, f)

@@ -3543,7 +3543,7 @@ end
         return err, error
     end
     paths(err, error) = [[(frame.func, frame.line) for frame in chain]
-                         for chain in err.callers[error]]
+                         for chain in first(err.callers[error])]
     # (other errors, e.g. a call to `pthread_getspecific` on macOS, can have callers too)
     message(err, error) = sprint(showerror, InvalidIRError(err.job, [error], err.explanations,
                                                            err.callers))
@@ -3625,6 +3625,7 @@ end
     err, error = dynamic_call_error(mod.kernel)
     found = paths(err, error)
     @test !isempty(found)
+    @test !last(err.callers[error])  # some paths were left out
     @test all(path -> first.(path) == [[row(i) for i in n-1:-1:1]; :kernel], found)
 
     # only a few paths are kept, and fewer are shown
@@ -3641,10 +3642,58 @@ end
         end
     end
     err, error = dynamic_call_error(mod.kernel)
-    @test length(err.callers[error]) == 5
+    @test length(first(err.callers[error])) == 5
     msg = message(err, error)
     @test count(r"\nor\n", msg) == 3
     @test occursin("or elsewhere", msg)
+
+    # when the walk is cut short, the message says that paths may be missing
+    ir = """
+        define void @helper() {
+          ret void
+        }
+        define void @b() !dbg !10 {
+          call void @helper(), !dbg !11
+          call void @helper(), !dbg !12
+          call void @a(), !dbg !13
+          ret void
+        }
+        define void @a() !dbg !20 {
+          call void @b(), !dbg !21
+          ret void
+        }
+        define void @kernel() !dbg !30 {
+          call void @a(), !dbg !31
+          ret void
+        }
+
+        !llvm.dbg.cu = !{!0}
+        !llvm.module.flags = !{!3}
+        !0 = distinct !DICompileUnit(language: DW_LANG_Julia, file: !1)
+        !1 = !DIFile(filename: "a.jl", directory: ".")
+        !2 = !DISubroutineType(types: !{})
+        !3 = !{i32 2, !"Debug Info Version", i32 3}
+        !10 = distinct !DISubprogram(name: "b", file: !1, type: !2, unit: !0)
+        !11 = !DILocation(line: 11, scope: !10)
+        !12 = !DILocation(line: 12, scope: !10)
+        !13 = !DILocation(line: 13, scope: !10)
+        !20 = distinct !DISubprogram(name: "a", file: !1, type: !2, unit: !0)
+        !21 = !DILocation(line: 21, scope: !20)
+        !30 = distinct !DISubprogram(name: "kernel", file: !1, type: !2, unit: !0)
+        !31 = !DILocation(line: 31, scope: !30)
+        """
+    (all_chains, all_complete), (some_chains, some_complete) = JuliaContext() do ctx
+        helper = parse(LLVM.Module, ir).functions["helper"]
+        GPUCompiler.caller_chains(helper, 5),
+        GPUCompiler.caller_chains(helper, 5; max_revisits=0)
+    end
+    @test length(all_chains) == 2 && all_complete
+    @test length(some_chains) == 1 && !some_complete
+    @test some_chains ⊆ all_chains
+    for (callers, truncated) in (((all_chains, true), false), ((some_chains, false), true))
+        incomplete = InvalidIRError(err.job, [error], err.explanations, Dict(error => callers))
+        @test occursin("or possibly elsewhere", sprint(showerror, incomplete)) == truncated
+    end
 end
 
 @testset "explanations in Julia code" begin
