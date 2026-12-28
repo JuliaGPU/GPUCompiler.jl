@@ -67,9 +67,17 @@ end
     # because it prints types in, e.g., error messages. That happens when those types are not
     # known, so compile functions that use containers of values. The same goes for other
     # functions that packages extend, like `startswith` (Tables.jl), `!=` (ReverseDiff.jl),
-    # or `convert` to tuples (which errors are).
+    # `convert` to tuples (which errors are), `merge` (DataStructures.jl), or `sizeof` of types
+    # (FortranFiles.jl).
     script = raw"""
         using GPUCompiler, LLVM
+
+        # a front-end that sets options that inference doesn't know
+        struct Params <: AbstractCompilerParams
+            options::NamedTuple
+        end
+        GPUCompiler.optimization_options(@nospecialize(job::CompilerJob{<:Any,Params})) =
+            job.config.params.options
 
         const Values = Vector{LLVM.Value}
         functions = [
@@ -112,7 +120,16 @@ end
             "check_ir" =>
                 ((jobs, mod, relocs) -> GPUCompiler.check_ir(jobs[1], mod, relocs),
                  (Vector{CompilerJob}, LLVM.Module, GPUCompiler.Relocations)),
+            "optimization_option" =>
+                ((jobs,) -> GPUCompiler.optimization_option(jobs[1], :instcombine, true),
+                 (Vector{CompilerJob},)),
+            "deserves_sret" =>
+                ((types, llvmts) -> GPUCompiler.deserves_sret(types[1], llvmts[1]),
+                 (Vector{DataType}, Vector{LLVM.LLVMType})),
         ]
+        # tested separately, as Julia's compiler, which this calls, depends on the other
+        # functions that are extended below
+        irgen_fn = ((jobs,) -> GPUCompiler.irgen(jobs[1]), (Vector{CompilerJob},))
         function isvalid_code((f, types))
             mi = only(Base.specializations(only(methods(f, types))))
             isdefined(mi, :cache) || return false
@@ -123,21 +140,27 @@ end
             end
             return true
         end
-        for (name, (f, types)) in functions
+        for (name, (f, types)) in [functions; "irgen" => irgen_fn]
             precompile(f, types) && isvalid_code((f, types)) || error("$name does not compile")
         end
+
+        struct FakeMap end
+        Base.merge(::FakeMap, others...) = FakeMap()
+        irgen_valid_after_merge = isvalid_code(irgen_fn)
 
         struct Foo end
         Base.show(io::IO, ::Type{Foo}) = print(io, "Foo")
         Base.startswith(::Foo, ::AbstractString) = false
         Base.:(!=)(::Foo, ::Integer) = true
         Base.convert(::Type{T}, ::Foo) where {T<:Tuple} = error()
+        Base.sizeof(::Type{Foo}) = 8
         struct Index <: Integer end
         (::Type{T})(::Index) where {T<:Union{Signed,Unsigned}} = T(1)
         struct FakeDict{K,V} <: AbstractDict{K,V} end
         Base.iterate(::Base.KeySet{<:Any, <:FakeDict}, state=1) = nothing
 
         invalidated = [name for (name, f) in functions if !isvalid_code(f)]
+        irgen_valid_after_merge || push!(invalidated, "irgen (after merge)")
 
         # On Julia 1.12 and 1.13, `>=` methods also invalidate this code in other ways.
         if VERSION >= v"1.14-"

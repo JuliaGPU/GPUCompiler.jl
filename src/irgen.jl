@@ -78,6 +78,7 @@ function irgen(@nospecialize(job::CompilerJob))
     if !isempty(renamed)
         for (mi, entry) in compiled
             # `func` and `specfunc` are `nothing` for a function that wasn't emitted
+            entry = entry::NamedTuple
             compiled[mi] = (; entry..., func = get(renamed, entry.func, entry.func),
                               specfunc = get(renamed, entry.specfunc, entry.specfunc))
         end
@@ -94,15 +95,16 @@ function irgen(@nospecialize(job::CompilerJob))
     elseif job.config.kernel
         entry.name = mangle_sig(job.source.specTypes)
     end
+    compiled_entry = compiled[job.source]::NamedTuple
     if job.config.entry_abi === :specfunc
-        func = compiled[job.source].func
+        func = compiled_entry.func
         specfunc = entry.name
     else
         func = entry.name
-        specfunc = compiled[job.source].specfunc
+        specfunc = compiled_entry.specfunc
     end
 
-    compiled[job.source] = (; compiled[job.source]..., func, specfunc)
+    compiled[job.source] = (; compiled_entry..., func, specfunc)
 
     # minimal required optimization
     @tracepoint "rewrite" begin
@@ -708,7 +710,7 @@ deserves_argbox(T) = !deserves_stack(T)
 deserves_retbox(T) = deserves_argbox(T)
 function deserves_sret(T, llvmT)
     @assert isa(T,DataType)
-    sizeof(T) > sizeof(Ptr{Cvoid}) && !isa(llvmT, LLVM.FloatingPointType) && !isa(llvmT, LLVM.VectorType)
+    Core.sizeof(T) > sizeof(Ptr{Cvoid}) && !isa(llvmT, LLVM.FloatingPointType) && !isa(llvmT, LLVM.VectorType)
 end
 
 
