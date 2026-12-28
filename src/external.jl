@@ -75,7 +75,9 @@ function signature_mismatch(mod, name, types...)
     f = get(mod.functions, name, nothing)
     types = f === nothing ? types : (LLVM.function_type(f), types...)
     error("The device function $name from a library of device code is called with different signatures" *
-          (isempty(types) ? "" : ": " * join(types, " and ")))
+          # unless it infers `String`s, `join` uses code for annotated strings on Julia 1.11+,
+          # which packages invalidate
+          (isempty(types) ? "" : ": " * join(String[string(ft) for ft in types], " and ")))
 end
 
 # the functions that external calls in `compiled` call

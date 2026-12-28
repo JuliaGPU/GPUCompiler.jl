@@ -82,7 +82,8 @@ isvalid_code = raw"""
     # known, so compile functions that use containers of values. The same goes for other
     # functions that packages extend, like `startswith` (Tables.jl), `!=` (ReverseDiff.jl),
     # `convert` to tuples (which errors are), `merge` (DataStructures.jl), or `sizeof` of types
-    # (FortranFiles.jl).
+    # (FortranFiles.jl). Errors that join values depend on `convert` to numbers
+    # (ReverseDiff.jl) on Julia 1.12, through its support for annotated strings.
     script = isvalid_code * raw"""
         using GPUCompiler, LLVM
 
@@ -140,6 +141,9 @@ isvalid_code = raw"""
             "deserves_sret" =>
                 ((types, llvmts) -> GPUCompiler.deserves_sret(types[1], llvmts[1]),
                  (Vector{DataType}, Vector{LLVM.LLVMType})),
+            "signature_mismatch" =>
+                ((mod, types) -> GPUCompiler.signature_mismatch(mod, "f", types[1]),
+                 (LLVM.Module, Vector{LLVM.LLVMType})),
             "backtrace" =>
                 (call -> GPUCompiler.backtrace(call), (LLVM.CallInst,)),
         ]
@@ -162,6 +166,7 @@ isvalid_code = raw"""
         Base.sizeof(::Type{Foo}) = 8
         struct Index <: Integer end
         (::Type{T})(::Index) where {T<:Union{Signed,Unsigned}} = T(1)
+        Base.convert(::Type{T}, ::Index) where {T<:Real} = T(1)
         struct FakeDict{K,V} <: AbstractDict{K,V} end
         Base.iterate(::Base.KeySet{<:Any, <:FakeDict}, state=1) = nothing
 
