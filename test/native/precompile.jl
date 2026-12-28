@@ -1,4 +1,5 @@
-
+# these test that package images keep device code, which needs the integrated cache
+if VERSION >= v"1.11"
 
 precompile_test_harness("Inference caching") do load_path
     # Write out the Native test setup as a micro package
@@ -312,3 +313,7 @@ precompile_test_harness("External calls") do load_path
         end
     end
 end
+
+else
+    @test_skip "requires Julia 1.11"
+end # VERSION >= v"1.11"
