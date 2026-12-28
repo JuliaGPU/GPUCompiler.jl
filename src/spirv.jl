@@ -477,6 +477,11 @@ function finish_ir!(job::CompilerJob{SPIRVCompilerTarget}, mod::LLVM.Module,
     # OpenCL's `fmin`/`fmax`, which don't order signed zeros
     lower_minimum_maximum!(mod)
 
+    # the back-ends miscompile or crash on integers that SPIR-V doesn't have, some even with an
+    # arbitrary-precision integer extension. leave those wider than 64 bits alone, as SPIR-V
+    # doesn't have an `i128` to promote them to either
+    legalize_odd_width_integers!(mod; max_width=64)
+
     # IGC drops fields when legalizing aggregates built by nested `insertvalue`s
     if job.config.target.driver === :intel
         flatten_nested_insertvalue!(mod)

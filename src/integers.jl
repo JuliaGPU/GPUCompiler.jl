@@ -7,9 +7,13 @@
 # SROA introduces such integers when it splits or widens an aggregate, e.g. copying the 3
 # padding bytes of `{i32, i8}` as one `i24`, or assembling a 7-byte alloca in an `i56`.
 #
+# SPIR-V only has 8, 16, 32 and 64-bit integers without an extension. LLVM's back-end rounds
+# the types up, but doesn't adapt every operation: stores overwrite the bytes after the value,
+# and arithmetic leaves bits set above it. The Khronos translator crashes.
+#
 # Legalize them like SelectionDAG's type legalizer does for other back-ends: promote every
 # odd-width value to the next power of two (and at least a byte), leaving its upper bits
-# undefined, and split loads and stores into power-of-two pieces, even volatile ones.
+# unspecified, and split loads and stores into power-of-two pieces, even volatile ones.
 # Operations whose result depends on the upper bits (right shifts, division, comparisons and
 # extensions) first clear or sign-fill them. Uses that are not legalized (e.g., calls) get the
 # value truncated back, and odd-width values that are not legalized (e.g., call results) are
@@ -17,10 +21,11 @@
 #
 # InstCombine forms odd-width reversals too: it recognizes the shifts and masks of Julia's
 # `bitreverse`, or of a hand-written byte swap, and replaces them with an intrinsic on only the
-# bits that may be set, so `bitreverse(x << 1)` reverses an `i63`. The AGX back-end crashes on
-# those or returns wrong bits. Reverse the promoted value, and shift the result down.
+# bits that may be set, so `bitreverse(x << 1)` reverses an `i63`. Reverse the promoted value
+# instead, and shift the result down.
 #
-# This has to run after the last InstCombine, which narrows promoted operations back.
+# This has to run after the last InstCombine, which narrows promoted operations back. Integers
+# whose promoted type would be wider than `max_width` bits are left alone.
 
 is_odd_width(T::LLVMType) =
     T isa LLVM.IntegerType && LLVM.width(T) != 1 &&
@@ -37,17 +42,17 @@ function called_reversal(inst::LLVM.Instruction)
     return m === nothing ? nothing : String(m[1])
 end
 
-function legalize_odd_width_integers!(mod::LLVM.Module)
+function legalize_odd_width_integers!(mod::LLVM.Module; max_width::Int=typemax(Int))
     changed = false
     for f in mod.functions
         isdeclaration(f) && continue
-        changed |= legalize_odd_width_integers!(f)
+        changed |= legalize_odd_width_integers!(f, max_width)
     end
     return changed
 end
 
-function legalize_odd_width_integers!(f::LLVM.Function)
-    odd(v) = is_odd_width(v.value_type)
+function legalize_odd_width_integers!(f::LLVM.Function, max_width::Int)
+    odd(v) = is_odd_width(v.value_type) && LLVM.width(v.value_type) <= max_width
     any(LLVM.blocks(f)) do bb
         any(inst -> odd(inst) || any(odd, LLVM.operands(inst)), LLVM.instructions(bb))
     end || return false

@@ -1460,6 +1460,9 @@ end
                 (piece_offset(st.pointer_operand), LLVM.width(st.value_operand.value_type),
                  st.alignment)
             end == expected
+            # a freeze keeps the AGX back-end from narrowing the shifts of an `i128` to the
+            # pieces, and it cannot legalize them
+            @test !any(inst -> LLVM.opcode(inst) == LLVM.API.LLVMFreeze, insts)
         end
     end
 
