@@ -27,8 +27,8 @@ const init_code = quote
 end
 
 testsuite = find_tests(@__DIR__)
-# an application that is compiled by a separate CI job
-filter!(((name, _),) -> !startswith(name, "trim/"), testsuite)
+# an application that is compiled by a separate CI job, and a package used by a test
+filter!(((name, _),) -> !startswith(name, r"trim/|prebuilt/"), testsuite)
 args = parse_args(ARGS)
 
 # captured variables that get boxed (`Core.Box`) lose their type

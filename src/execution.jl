@@ -46,6 +46,10 @@ output during precompilation, as session handles cannot be serialized. Exception
 
 Hits don't take a lock. Concurrent misses may each run `lookup`, so it has to be thread-safe
 itself, and stored results may be discarded at any point.
+
+Programs built by `juliac --trim` can't call `lookup`, as they don't include a compiler.
+Back-ends can support them by implementing [`prebuilt_type`](@ref), [`prebuild`](@ref) and
+[`load_prebuilt`](@ref), which replace it.
 """
 @inline function cached_lookup(lookup::L, ::Type{V}, ::Type{F}, ::Type{TT},
                                key::K) where {L,V,F,TT,K}
@@ -108,22 +112,25 @@ end
     end
 
     value = lookup()::V
-    if store
-        # keep the most recent results, except for one with the same world and key that
-        # another task may have stored meanwhile
-        kept = LookupCacheEntry{K,V}[]
-        entry = @atomic :acquire cache.head
-        while entry !== nothing && length(kept) < LOOKUP_CACHE_SIZE - 1
-            if entry.world != world || !isequal(entry.key, key)
-                push!(kept, entry)
-            end
-            entry = entry.next
-        end
-        tail = nothing
-        for entry in Iterators.reverse(kept)
-            tail = LookupCacheEntry{K,V}(entry.world, entry.key, entry.value, tail)
-        end
-        @atomic :release cache.head = LookupCacheEntry{K,V}(world, key, value, tail)
-    end
+    store && store_result!(cache, world, key, value)
     return value
+end
+
+# keep the most recent results, except for one with the same world and key that another task
+# may have stored meanwhile
+function store_result!(cache::LookupCache{K,V}, world::UInt, key::K, value::V) where {K,V}
+    kept = LookupCacheEntry{K,V}[]
+    entry = @atomic :acquire cache.head
+    while entry !== nothing && length(kept) < LOOKUP_CACHE_SIZE - 1
+        if entry.world != world || !isequal(entry.key, key)
+            push!(kept, entry)
+        end
+        entry = entry.next
+    end
+    tail = nothing
+    for entry in Iterators.reverse(kept)
+        tail = LookupCacheEntry{K,V}(entry.world, entry.key, entry.value, tail)
+    end
+    @atomic :release cache.head = LookupCacheEntry{K,V}(world, key, value, tail)
+    return
 end
