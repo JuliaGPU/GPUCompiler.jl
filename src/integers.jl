@@ -309,3 +309,228 @@ function legalize_odd_width_integers!(f::LLVM.Function, max_width::Int)
     end
     return true
 end
+
+# Expansion of integers wider than 64 bits
+#
+# LLVM computes some 64-bit values in wider types. For example, IndVarSimplify replaces a loop
+# that sums `1:n` by `n*(n+1)/2`, which ScalarEvolution computes in an `i65`, as the product
+# may need another bit before dividing it; higher powers need a few bits more. Julia's
+# `widemul` uses an `i128`. Neither Metal nor SPIR-V supports arithmetic on such integers.
+#
+# Expand integers of up to 128 bits like SelectionDAG's type legalizer does, representing them
+# by two 64-bit halves. As above, the bits above the original width can have any value. Functions
+# that also use such integers in other ways, e.g. loading or dividing them, are not expanded.
+#
+# `mul_hi!(builder, x, y)` should emit the high half of an unsigned 64-bit multiplication.
+
+is_wide_integer(T::LLVMType) = T isa LLVM.IntegerType && 64 < LLVM.width(T) <= 128
+
+const EXPANDABLE_OPCODES = (
+    LLVM.API.LLVMZExt, LLVM.API.LLVMSExt, LLVM.API.LLVMTrunc, LLVM.API.LLVMAdd,
+    LLVM.API.LLVMSub, LLVM.API.LLVMMul, LLVM.API.LLVMAnd, LLVM.API.LLVMOr, LLVM.API.LLVMXor,
+    LLVM.API.LLVMShl, LLVM.API.LLVMLShr, LLVM.API.LLVMAShr, LLVM.API.LLVMSelect,
+    LLVM.API.LLVMFreeze, LLVM.API.LLVMICmp, LLVM.API.LLVMPHI)
+
+function expand_wide_integers!(mul_hi!, mod::LLVM.Module)
+    changed = false
+    for f in collect(mod.functions)
+        isdeclaration(f) && continue
+        changed |= expand_wide_integers!(mul_hi!, f)
+    end
+    return changed
+end
+
+function expand_wide_integers!(mul_hi!, f::LLVM.Function)
+    wide(v) = is_wide_integer(v.value_type)
+    uses_wide(inst) = wide(inst) || any(wide, inst.operands)
+    any(bb -> any(uses_wide, bb.instructions), f.blocks) || return false
+
+    insts = LLVM.Instruction[]
+    for bb in reverse_post_order(f), inst in bb.instructions
+        uses_wide(inst) && push!(insts, inst)
+    end
+    supported_type(v) = v.value_type isa LLVM.IntegerType && LLVM.width(v.value_type) <= 128
+    supported_operand(v) = supported_type(v) &&
+        (!wide(v) || v isa LLVM.Instruction || v isa ConstantInt ||
+         v isa LLVM.UndefValue || v isa LLVM.PoisonValue)
+    all(insts) do inst
+        LLVM.opcode(inst) in EXPANDABLE_OPCODES && supported_type(inst) &&
+            all(supported_operand, inst.operands)
+    end || return false
+
+    T = LLVM.Int64Type()
+    const64(x) = ConstantInt(T, x)
+    zero = const64(0)
+    halves = Dict{LLVM.Value,NTuple{2,LLVM.Value}}()
+
+    @dispose builder=IRBuilder() begin
+        # most values are zero-extended, so avoid operations on zero
+        add(x, y) = x == zero ? y : y == zero ? x : add!(builder, x, y)
+        mul(x, y) = x == zero || y == zero ? zero : mul!(builder, x, y)
+        or(x, y) = x == zero ? y : y == zero ? x : or!(builder, x, y)
+        shl(x, n) = x == zero ? zero : shl!(builder, x, const64(n))
+        icmp(pred, x, y) = icmp!(builder, pred, x, y)
+
+        # the low and high half of a wide value
+        function split(v)
+            haskey(halves, v) && return halves[v]
+            v isa ConstantInt || return (zero, zero)    # undef or poison
+            high = lshr!(builder, v, ConstantInt(v.value_type, 64))
+            return (trunc!(builder, v, T), trunc!(builder, high, T))
+        end
+        # ... with the bits above its width cleared, or filled with its sign
+        function split_zext(v)
+            lo, hi = split(v)
+            width = LLVM.width(v.value_type) - 64
+            (width == 64 || hi == zero) && return (lo, hi)
+            return (lo, and!(builder, hi, const64((UInt64(1) << width) - 1)))
+        end
+        function split_sext(v)
+            lo, hi = split(v)
+            amount = 128 - LLVM.width(v.value_type)
+            amount == 0 && return (lo, hi)
+            return (lo, ashr!(builder, shl(hi, amount), const64(amount)))
+        end
+
+        # (shifting by the width or more gives poison, so any amount does)
+        constant_amount(amount) = Int(mod(convert(BigInt, amount), 128))
+        # the amount to shift the halves by, 63 minus that, and whether to also swap them
+        function split_amount(amount)
+            lo, _ = split(amount)
+            n = and!(builder, lo, const64(63))
+            large = icmp(LLVM.IntPredicate.NE, and!(builder, lo, const64(64)), zero)
+            return n, xor!(builder, n, const64(63)), large
+        end
+
+        function expand_shl(v, amount)
+            lo, hi = split(v)
+            if amount isa ConstantInt
+                n = constant_amount(amount)
+                n == 0 && return (lo, hi)
+                n >= 64 && return (zero, shl(lo, n - 64))
+                return (shl(lo, n), or(shl(hi, n), lshr!(builder, lo, const64(64 - n))))
+            end
+            n, inv, large = split_amount(amount)
+            # (shift in two steps, as shifting by 64 is undefined)
+            carry = lshr!(builder, lshr!(builder, lo, const64(1)), inv)
+            lo′ = shl!(builder, lo, n)
+            hi′ = or!(builder, shl!(builder, hi, n), carry)
+            return (select!(builder, large, zero, lo′), select!(builder, large, lo′, hi′))
+        end
+        function expand_shr(v, amount, signed)
+            shr! = signed ? ashr! : lshr!
+            lo, hi = signed ? split_sext(v) : split_zext(v)
+            fill = signed ? ashr!(builder, hi, const64(63)) : zero
+            if amount isa ConstantInt
+                n = constant_amount(amount)
+                n == 0 && return (lo, hi)
+                n >= 64 && return (shr!(builder, hi, const64(n - 64)), fill)
+                return (or(lshr!(builder, lo, const64(n)), shl(hi, 64 - n)),
+                        shr!(builder, hi, const64(n)))
+            end
+            n, inv, large = split_amount(amount)
+            carry = shl!(builder, shl!(builder, hi, const64(1)), inv)
+            lo′ = or!(builder, lshr!(builder, lo, n), carry)
+            hi′ = shr!(builder, hi, n)
+            return (select!(builder, large, hi′, lo′), select!(builder, large, fill, hi′))
+        end
+
+        # the halves of a wide instruction
+        function expand_producer(inst)
+            op = LLVM.opcode(inst)
+            ops = inst.operands
+            if op in (LLVM.API.LLVMZExt, LLVM.API.LLVMSExt)
+                signed = op == LLVM.API.LLVMSExt
+                wide(ops[1]) && return signed ? split_sext(ops[1]) : split_zext(ops[1])
+                x = ops[1]
+                if LLVM.width(x.value_type) < 64
+                    x = signed ? sext!(builder, x, T) : zext!(builder, x, T)
+                end
+                # the halves have to agree on the value of an undefined operand
+                lo = LLVM.freeze!(builder, x)
+                return (lo, signed ? ashr!(builder, lo, const64(63)) : zero)
+            elseif op in (LLVM.API.LLVMTrunc, LLVM.API.LLVMFreeze)
+                # (the halves are never undefined)
+                return split(ops[1])
+            elseif op == LLVM.API.LLVMAdd
+                (xl, xh), (yl, yh) = split(ops[1]), split(ops[2])
+                lo = add!(builder, xl, yl)
+                carry = zext!(builder, icmp(LLVM.IntPredicate.ULT, lo, xl), T)
+                return (lo, add(add(xh, yh), carry))
+            elseif op == LLVM.API.LLVMSub
+                (xl, xh), (yl, yh) = split(ops[1]), split(ops[2])
+                borrow = zext!(builder, icmp(LLVM.IntPredicate.ULT, xl, yl), T)
+                hi = sub!(builder, sub!(builder, xh, yh), borrow)
+                return (sub!(builder, xl, yl), hi)
+            elseif op == LLVM.API.LLVMMul
+                (xl, xh), (yl, yh) = split(ops[1]), split(ops[2])
+                hi = add(mul_hi!(builder, xl, yl), add(mul(xl, yh), mul(xh, yl)))
+                return (mul!(builder, xl, yl), hi)
+            elseif op in (LLVM.API.LLVMAnd, LLVM.API.LLVMOr, LLVM.API.LLVMXor)
+                build! = op == LLVM.API.LLVMAnd ? and! : op == LLVM.API.LLVMOr ? or! : xor!
+                return map((x, y) -> build!(builder, x, y), split(ops[1]), split(ops[2]))
+            elseif op == LLVM.API.LLVMShl
+                return expand_shl(ops[1], ops[2])
+            elseif op in (LLVM.API.LLVMLShr, LLVM.API.LLVMAShr)
+                return expand_shr(ops[1], ops[2], op == LLVM.API.LLVMAShr)
+            else
+                @assert op == LLVM.API.LLVMSelect
+                # (choosing the same value for both halves)
+                cond = LLVM.freeze!(builder, ops[1])
+                return map((x, y) -> select!(builder, cond, x, y),
+                           split(ops[2]), split(ops[3]))
+            end
+        end
+
+        # the replacement of an instruction that only uses wide values
+        function expand_consumer(inst)
+            if LLVM.opcode(inst) == LLVM.API.LLVMTrunc
+                lo, _ = split(inst.operands[1])
+                T_inst = inst.value_type
+                return LLVM.width(T_inst) == 64 ? lo : trunc!(builder, lo, T_inst)
+            end
+            @assert inst isa LLVM.ICmpInst
+            pred = LLVM.predicate(inst)
+            extend = LLVM.is_signed_predicate(pred) ? split_sext : split_zext
+            (xl, xh), (yl, yh) = extend(inst.operands[1]), extend(inst.operands[2])
+            pred == LLVM.IntPredicate.EQ &&
+                return and!(builder, icmp(pred, xl, yl), icmp(pred, xh, yh))
+            pred == LLVM.IntPredicate.NE &&
+                return or!(builder, icmp(pred, xl, yl), icmp(pred, xh, yh))
+            # the low halves are unsigned
+            low_pred = pred == LLVM.IntPredicate.SGT ? LLVM.IntPredicate.UGT :
+                       pred == LLVM.IntPredicate.SGE ? LLVM.IntPredicate.UGE :
+                       pred == LLVM.IntPredicate.SLT ? LLVM.IntPredicate.ULT :
+                       pred == LLVM.IntPredicate.SLE ? LLVM.IntPredicate.ULE : pred
+            return select!(builder, icmp(LLVM.IntPredicate.EQ, xh, yh),
+                           icmp(low_pred, xl, yl), icmp(pred, xh, yh))
+        end
+
+        for inst in insts
+            position!(builder, LLVM.before(inst))
+            if inst isa LLVM.PHIInst
+                halves[inst] = (phi!(builder, T), phi!(builder, T))
+            elseif wide(inst)
+                halves[inst] = expand_producer(inst)
+            else
+                replace_uses!(inst, expand_consumer(inst))
+            end
+        end
+
+        for inst in insts
+            inst isa LLVM.PHIInst || continue
+            for (val, bb) in LLVM.incoming(inst)
+                for (phi, half) in zip(halves[inst], split(val))
+                    append!(LLVM.incoming(phi), [(half, bb)])
+                end
+            end
+        end
+    end
+
+    # (these can use each other in a cycle)
+    for inst in insts
+        wide(inst) && replace_uses!(inst, PoisonValue(inst.value_type))
+    end
+    foreach(erase!, insts)
+    return true
+end

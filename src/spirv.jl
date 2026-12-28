@@ -478,8 +478,12 @@ function finish_ir!(job::CompilerJob{SPIRVCompilerTarget}, mod::LLVM.Module,
     lower_minimum_maximum!(mod)
 
     # the back-ends miscompile or crash on integers that SPIR-V doesn't have, some even with an
-    # arbitrary-precision integer extension. leave those wider than 64 bits alone, as SPIR-V
-    # doesn't have an `i128` to promote them to either
+    # arbitrary-precision integer extension. leave those that couldn't be expanded alone, as
+    # SPIR-V doesn't have an `i128` to promote them to either
+    expand_wide_integers!(mod) do builder, x, y
+        call_spirv_builtin!(builder, mod, "__spirv_ocl_u_mul_hi", x.value_type,
+                            LLVM.Value[x, y], MUL_HI_TYPES[64][2]^2)
+    end
     legalize_odd_width_integers!(mod; max_width=64)
 
     # IGC drops fields when legalizing aggregates built by nested `insertvalue`s

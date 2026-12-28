@@ -1583,6 +1583,38 @@ end
     end
 end
 
+@testset "wide integers" begin
+    mod = @eval module $(gensym())
+        # these loops are replaced by their closed form, which ScalarEvolution computes in more
+        # than 64 bits (to divide, e.g., n*(n+1) by 2 without losing the upper bit)
+        function sum1(n)
+            s = 0
+            for i in 1:n
+                s += i
+            end
+            return s
+        end
+        function sum3(n)
+            s = 0
+            for i in 1:n
+                s += i * i * i
+            end
+            return s
+        end
+    end
+
+    for f in (mod.sum1, mod.sum3)
+        @test @filecheck begin
+            @check_label "define i64"
+            @check_not "{{i(6[5-9]|[7-9][0-9]|1[0-2][0-9])[^0-9]}}"
+            @check "air.mul_hi.u.i64"
+            @check_not "{{i(6[5-9]|[7-9][0-9]|1[0-2][0-9])[^0-9]}}"
+            @check "ret i64"
+            Metal.code_native(f, Tuple{Int})
+        end
+    end
+end
+
 @testset "boxed constant classification" begin
     JuliaContext() do ctx
         mod = LLVM.Module("boxed-constant-classification")
