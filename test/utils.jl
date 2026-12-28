@@ -461,3 +461,11 @@ end
         end
     end
 end
+
+@testset "has_color" begin
+    @test !GPUCompiler.has_color(IOBuffer())
+    @test !GPUCompiler.has_color(IOContext(IOBuffer()))
+    @test !GPUCompiler.has_color(IOContext(IOBuffer(), :color => false))
+    @test GPUCompiler.has_color(IOContext(IOBuffer(), :color => true))
+    @test GPUCompiler.has_color(stderr) == get(stderr, :color, false)
+end

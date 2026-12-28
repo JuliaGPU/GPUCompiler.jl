@@ -428,13 +428,11 @@ end
 # register them with Julia's library, which GPUCompiler requires as its IR comes from
 # Julia's code generator, even when the `libLLVM` preference makes another the default.
 function initialize_llvm(lib::LLVM.Library=LLVM.Library(:julia))
-    LLVM.library!(lib) do
-        LLVM.InitializeAllTargets()
-        LLVM.InitializeAllTargetInfos()
-        LLVM.InitializeAllAsmPrinters()
-        LLVM.InitializeAllAsmParsers()
-        LLVM.InitializeAllTargetMCs()
-    end
+    LLVM.InitializeAllTargets(lib)
+    LLVM.InitializeAllTargetInfos(lib)
+    LLVM.InitializeAllAsmPrinters(lib)
+    LLVM.InitializeAllAsmParsers(lib)
+    LLVM.InitializeAllTargetMCs(lib)
     return
 end
 

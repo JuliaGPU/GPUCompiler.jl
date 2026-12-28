@@ -173,6 +173,16 @@ using Logging
 
 const STDERR_HAS_COLOR = Ref{Bool}(false)
 
+# `get(io, :color, false)`, without the dynamic dispatch that cannot be trimmed
+function has_color(io::IO)
+    if io isa Base.TTY
+        return get(io, :color, false)::Bool
+    elseif io isa IOContext
+        return get(io, :color, false) === true
+    end
+    return false
+end
+
 # Call into the latest world: custom loggers are usually defined after the compiler,
 # which may run in an older world (e.g. through `invoke_in_world`). As a dynamic call,
 # combined with @nospecialize, it also avoids invalidation by recording no backedges.

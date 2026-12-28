@@ -1,0 +1,9 @@
+name = "TrimTest"
+uuid = "0b1a7f0e-6c0e-4d0c-9a55-3f0f6b7a2d41"
+version = "0.1.0"
+
+[deps]
+GPUCompiler = "61eb1bfa-7361-4325-ad38-22787b887f55"
+
+[sources]
+GPUCompiler = {path = "../.."}
