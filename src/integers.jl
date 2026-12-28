@@ -51,20 +51,15 @@ function legalize_odd_width_integers!(mod::LLVM.Module; max_width::Int=typemax(I
     return changed
 end
 
-function legalize_odd_width_integers!(f::LLVM.Function, max_width::Int)
-    odd(v) = is_odd_width(v.value_type) && LLVM.width(v.value_type) <= max_width
-    any(LLVM.blocks(f)) do bb
-        any(inst -> odd(inst) || any(odd, LLVM.operands(inst)), LLVM.instructions(bb))
-    end || return false
-
-    # visit the blocks in reverse post-order, so that values are legalized before their uses
-    # (except in phis, which are completed last), and then the unreachable ones
+# the blocks in reverse post-order, so that values are visited before their uses (except by
+# phis), and then the unreachable ones
+function reverse_post_order(f::LLVM.Function)
     order = LLVM.BasicBlock[]
     visited = Set{LLVM.BasicBlock}([LLVM.entry(f)])
     stack = [(LLVM.entry(f), 1)]
     while !isempty(stack)
         bb, i = stack[end]
-        succs = collect(LLVM.successors(LLVM.terminator(bb)))
+        succs = LLVM.successors(LLVM.terminator(bb))
         if i <= length(succs)
             stack[end] = (bb, i + 1)
             succ = succs[i]
@@ -79,7 +74,16 @@ function legalize_odd_width_integers!(f::LLVM.Function, max_width::Int)
     end
     reverse!(order)
     append!(order, Iterators.filter(bb -> !(bb in visited), LLVM.blocks(f)))
+    return order
+end
 
+function legalize_odd_width_integers!(f::LLVM.Function, max_width::Int)
+    odd(v) = is_odd_width(v.value_type) && LLVM.width(v.value_type) <= max_width
+    any(LLVM.blocks(f)) do bb
+        any(inst -> odd(inst) || any(odd, LLVM.operands(inst)), LLVM.instructions(bb))
+    end || return false
+
+    order = reverse_post_order(f)
     typed_ptrs = supports_typed_pointers(context())
     T_i8 = LLVM.Int8Type()
     aa_kinds = (MD_tbaa, MD_alias_scope, MD_noalias)
