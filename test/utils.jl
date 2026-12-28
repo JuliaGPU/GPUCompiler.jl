@@ -445,6 +445,32 @@ end
         MetalCompilerTarget(; macos=v"15", metal=v"3.2", air=v"2.7")) === nothing
 end
 
+# run the legalized reversals on the host to check their results
+@testset "legalization of $op.i$width" for (op, width) in
+        (("bitreverse", 2), ("bitreverse", 7), ("bitreverse", 12), ("bitreverse", 24),
+         ("bitreverse", 31), ("bitreverse", 33), ("bitreverse", 63), ("bswap", 48))
+    ir = Context() do ctx
+        mod = parse(LLVM.Module, """
+            declare i$width @llvm.$op.i$width(i$width)
+            define i64 @entry(i64 %x) {
+              %t = trunc i64 %x to i$width
+              %r = call i$width @llvm.$op.i$width(i$width %t)
+              %z = zext i$width %r to i64
+              ret i64 %z
+            }""")
+        @test GPUCompiler.legalize_odd_width_integers!(mod)
+        @test !GPUCompiler.legalize_odd_width_integers!(mod)
+        @test verify(mod) === nothing
+        string(mod)
+    end
+    @test !occursin("call i$width ", ir)
+    f = @eval x -> Base.llvmcall(($ir, "entry"), UInt64, Tuple{UInt64}, x)
+    reference = op == "bswap" ? bswap : bitreverse
+    for x in UInt64[0, 1, 2, 5, typemax(UInt64), 1 << (width - 1), rand(UInt64, 20)...]
+        @test Base.invokelatest(f, x) == reference(x << (64 - width))
+    end
+end
+
 @testset "elementwise scalarization" begin
     JuliaContext() do ctx
         @dispose mod=parse(LLVM.Module, """
