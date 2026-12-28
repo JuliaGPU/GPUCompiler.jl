@@ -1644,11 +1644,11 @@ function narrow_srem_guards!(mod::LLVM.Module)
             end
             ok || continue
 
-            # the -1 path didn't use `x`, which may thus be poison there, and branching on
-            # poison is UB. freeze it, and have the `srem` use the frozen value too.
+            # like Julia, assume that `x` isn't poison, which would make this branch UB. a
+            # `freeze` would rule that out, but hides the range of `x` from LLVM, e.g. that
+            # an index isn't negative, so that its divisions stay signed.
             position!(builder, LLVM.before(br))
-            x = LLVM.freeze!(builder, LLVM.operands(r)[1])
-            LLVM.operands(r)[1] = x
+            x = LLVM.operands(r)[1]
             tmin = ConstantInt(T, big(1) << (LLVM.width(T) - 1))
             overflows = and!(builder, cond, icmp!(builder, LLVM.API.LLVMIntEQ, x, tmin))
             LLVM.condition!(br, overflows)

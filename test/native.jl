@@ -1547,6 +1547,17 @@ end
         # an index is never `typemin`, so nothing guards the remainder
         index_rem(i::UInt32, y::Int64) = rem(Int64(i), y)
 
+        # converts a linear index, computed from values that LLVM can't prove are not poison
+        function linear_index(p::Ptr{UInt16})
+            i = Int64(unsafe_load(p, 1)) * Int64(unsafe_load(p, 2)) + Int64(unsafe_load(p, 3))
+            strides, extents, target = (1, 72, 72^2), (72, 72, 72), (72^2, 72, 1)
+            o = 0
+            @inbounds for d in 1:length(strides)
+                o += (i ÷ strides[d]) % extents[d] * target[d]
+            end
+            return o
+        end
+
         function rems!(out::Ptr{T}, xs::Ptr{T}, ys::Ptr{T}, n::Int) where {T}
             for i in 1:n
                 unsafe_store!(out, rem(unsafe_load(xs, i), unsafe_load(ys, i)), i)
@@ -1564,7 +1575,18 @@ end
         Native.code_llvm(mod.index_rem, Tuple{UInt32, Int64})
     end
 
-    # the rewrite itself: the guard tests the frozen numerator that the `srem` divides, and
+    # the guard doesn't hide that an index is not negative, so its divisions become unsigned
+    # (#1206)
+    @test @filecheck begin
+        @check_label "define {{.*}}linear_index"
+        @check_not "{{sdiv|srem}}"
+        @check "udiv"
+        @check_not "{{sdiv|srem}}"
+        @check "ret i64"
+        Native.code_llvm(mod.linear_index, Tuple{Ptr{UInt16}})
+    end
+
+    # the rewrite itself: the guard tests the numerator that the `srem` divides, and
     # a join block that tells the two paths apart by anything else is left alone
     function narrowed(extra_phi)
         Context() do ctx
@@ -1588,13 +1610,13 @@ end
         end
     end
     @test @filecheck begin
-        @check "%[[X:.+]] = freeze i64 %x"
-        @check "icmp eq i64 %[[X]], -9223372036854775808"
-        @check "srem i64 %[[X]], %y"
+        @check "%[[MIN:.+]] = icmp eq i64 %x, -9223372036854775808"
+        @check "%[[OVF:.+]] = and i1 %m1, %[[MIN]]"
+        @check "br i1 %[[OVF]]"
+        @check "srem i64 %x, %y"
         narrowed(false)
     end
     @test @filecheck begin
-        @check_not "freeze"
         @check "br i1 %m1"
         narrowed(true)
     end
