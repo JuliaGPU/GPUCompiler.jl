@@ -4660,6 +4660,34 @@ end
     end
 end
 
+@testset "types that extend `sizeof`" begin
+    # A package can define the size of a type as something else than what it occupies in
+    # memory (e.g. FortranFiles.jl's strings), which should not affect the code we generate.
+    mod = @eval module $(gensym())
+        struct Pair
+            a::Int64
+            b::Int64
+        end
+        Base.sizeof(::Type{Pair}) = 0
+    end
+
+    # the generator, as `alloca` itself doesn't see methods that are defined after it
+    @test occursin("128", string(GPUCompiler.alloca_value(mod.Pair, 8, 0)))
+
+    job, _ = Native.create_job(identity, (Int,); jlruntime=false)
+    obj = Ref{Any}(mod.Pair(1, 2))
+    JuliaContext() do ctx
+        @dispose m=LLVM.Module("test") begin
+            LLVM.GlobalVariable(m, LLVM.PointerType(LLVM.Int8Type()), "jl_global")
+            GC.@preserve obj begin
+                ptr = ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), obj[])
+                GPUCompiler.collect_julia_value_relocations!(job, m, Dict("jl_global" => ptr))
+            end
+            @test occursin("[16 x i8] c\"\\01", string(m))
+        end
+    end
+end
+
 @testset "stack allocation intrinsic" begin
     mod = @eval module $(gensym())
         import ..GPUCompiler

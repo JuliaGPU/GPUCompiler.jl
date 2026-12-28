@@ -394,7 +394,7 @@ function collect_julia_value_relocations!(@nospecialize(job::CompilerJob), mod::
         # mapped global, so a null here means those maps are out of sync.
         init == C_NULL && error("Missing Julia object for global '$name'")
         obj = Base.unsafe_pointer_to_objref(init)
-        if materialize_boxes && isbitstype(typeof(obj)) && sizeof(typeof(obj)) > 0 &&
+        if materialize_boxes && isbitstype(typeof(obj)) && Core.sizeof(typeof(obj)) > 0 &&
            !(obj isa Bool)
             val = materialize_box!(mod, relocs, namespace, sites, gv, obj, init)
             gv.initializer = val
@@ -448,7 +448,7 @@ function materialize_box!(mod::LLVM.Module, relocs::Relocations, namespace::Stri
                           init::Ptr{Cvoid})
     obj_type = typeof(obj)
     @assert isbitstype(obj_type)
-    obj_size = sizeof(obj_type)
+    obj_size = Core.sizeof(obj_type)
     @assert obj_size > 0
 
     W = sizeof(Int)
