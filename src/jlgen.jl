@@ -8,6 +8,7 @@
 else
     tls_world_age() = ccall(:jl_get_tls_world_age, UInt, ())
 end
+@public tls_world_age
 
 
 ## looking up method instances
@@ -87,6 +88,13 @@ with such argument types could dispatch to several.
 """
 methodinstance
 
+"""
+    generic_methodinstance(ft::Type, tt::Type, [world::UInt]; method_table_view=nothing)
+
+Look up a method instance like [`methodinstance`](@ref), but also for signatures that are not
+concrete: this selects the single method that covers the whole signature. With a
+`method_table_view`, methods from its overlay tables take precedence.
+"""
 function generic_methodinstance(@nospecialize(ft::Type), @nospecialize(tt::Type),
                                 world::Integer=tls_world_age();
                                 method_table_view::Union{Nothing,CC.MethodTableView}=nothing)

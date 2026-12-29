@@ -39,6 +39,7 @@ struct ExceptionSite
     reason::String
     frames::Vector{ExceptionFrame}
 end
+@public ExceptionSite
 
 Base.:(==)(a::ExceptionSite, b::ExceptionSite) =
     a.name == b.name && a.reason == b.reason && a.frames == b.frames
@@ -90,6 +91,7 @@ macro gputhrow(name::String, reason::String)
         throw(nothing)
     end)
 end
+@public @gputhrow
 
 # the name and reason that `@gputhrow` gave the throw `call`, if any
 function thrown_exception_info(call::LLVM.CallInst)

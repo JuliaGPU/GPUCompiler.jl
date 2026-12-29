@@ -1,5 +1,11 @@
 # Device libraries
 
+"""
+DeviceLibrary
+
+Supertype of the libraries that [`device_libraries`](@ref) returns: a [`JuliaLibrary`](@ref) or
+a [`BitcodeLibrary`](@ref).
+"""
 abstract type DeviceLibrary end
 
 """

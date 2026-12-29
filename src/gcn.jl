@@ -8,6 +8,12 @@ const AMDGPU_LLVM_Backend_jll =
 
 export GCNCompilerTarget
 
+"""
+GCNCompilerTarget(; dev_isa::String, features::String="", kwargs...)
+
+A target for AMD GPUs. `dev_isa` is the name of the processor, e.g. `"gfx1030"`, and `features`
+are its LLVM target features. See the definition for the other options.
+"""
 Base.@kwdef struct GCNCompilerTarget <: AbstractCompilerTarget
     dev_isa::String
     features::String=""

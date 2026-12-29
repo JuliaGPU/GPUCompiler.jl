@@ -1511,12 +1511,22 @@ function kernel_state_intr(mod::LLVM.Module, T_state)
     return state_intr
 end
 
-# run-time equivalent
+"""
+    kernel_state_value(state::Type)
+
+An expression that evaluates to the kernel state, for use in a `@generated` function. `state`
+is the type that [`kernel_state_type`](@ref) returns.
+
+```julia
+@inline @generated kernel_state() = GPUCompiler.kernel_state_value(KernelState)
+```
+"""
 kernel_state_value(state) = generate_llvmcall(state, Tuple{}) do builder
     T_state = convert(LLVMType, state)
     state_intr = kernel_state_intr(current_module(builder), T_state)
     call!(builder, state_intr.function_type, state_intr, Value[], "state")
 end
+@public kernel_state_value
 
 
 ## debug level
@@ -1543,10 +1553,12 @@ kernel_debug_level_value() = generate_llvmcall(Int32, Tuple{}) do builder
     call!(builder, intr.function_type, intr, Value[], "debug_level")
 end
 
-# device-facing accessor: the compiling job's debug level as an `Int32` compile-time constant.
-# exported for back-end device runtimes (e.g. to gate exception reporting); it takes no
-# back-end-specific argument, so unlike `kernel_state` there's no need for a per-back-end
-# definition. not intended for user code.
+"""
+    kernel_debug_level()::Int32
+
+The debug level of the job that is being compiled, as a compile-time constant. This is for the
+device code of back-ends, e.g., to only report details of exceptions at higher levels.
+"""
 @inline @generated kernel_debug_level() = kernel_debug_level_value()
 export kernel_debug_level
 

@@ -22,6 +22,14 @@ export JuliaContext
 # This is always a context of Julia's LLVM, even if another library is active, because Julia's
 # code generator emits into it. With the `llvmgpu` toolchain, the do-block form also activates
 # a context of libLLVMGPU, for the modules that move there.
+"""
+    JuliaContext(f)
+    JuliaContext()
+
+Call `f` with an active LLVM context that Julia can generate code in, which [`compile`](@ref)
+requires, and dispose of the context afterwards. Without `f`, return a `ThreadSafeContext`. The
+caller then has to activate the context it contains, and dispose of it.
+"""
 function JuliaContext(; opaque_pointers=nothing)
     # XXX: remove
     ThreadSafeContext(; opaque_pointers, library=julia_library)
@@ -85,6 +93,17 @@ with_compile_hook(f, hook) = with(f, active_compile_hook => hook)
 
 Compile a `job` to one of the following formats as specified by the `target` argument:
 `:llvm` for LLVM IR, `:asm` for assembly, or `:obj` for object code.
+
+Returns the result, and metadata with the following properties:
+
+- `entry`: the `LLVM.Function` of the entry point
+- `ir`: the LLVM module that the code was generated from (not for `:llvm`)
+- `relocations`: the [`Relocations`](@ref) of the code
+- `exception_sites`: a vector of [`ExceptionSite`](@ref)s, only for top-level jobs that
+  [`uses_exception_sites`](@ref)
+- `param_spill`: a [`ParamSpillPlan`](@ref) for top-level kernels that are compiled with a
+  `kernel_param_budget`, even if no arguments had to be moved to memory, or `nothing`
+- `compiled`: to pass to [`external_libraries`](@ref)
 
 The default [`relocation_lowering`](@ref) strategy resolves Julia-value relocations in the
 `:llvm` result. Other strategies retain relocation metadata for their loader.
@@ -804,6 +823,16 @@ emit_asm(@nospecialize(job::CompilerJob), ir::LLVM.Module,
          format::LLVM.CodeGenFileType.T) =
     emit_asm(job, ir, Relocations(), format)
 
+"""
+    emit_asm(job::CompilerJob, ir::LLVM.Module, relocs::Relocations,
+             format::LLVM.CodeGenFileType.T)
+
+Generate machine code for the module that `compile(:llvm, job)` returned, for back-ends that need
+to inspect or change it first. Returns the code, and metadata, which is currently empty.
+
+`relocs` are the `relocations` from the metadata, which this finalizes: afterwards, they
+describe the generated code. This modifies `ir`, but does not dispose of it.
+"""
 @locked function emit_asm(@nospecialize(job::CompilerJob), ir::LLVM.Module,
                           relocs::Relocations, format::LLVM.CodeGenFileType.T)
     code = in_context(ir) do
@@ -821,3 +850,4 @@ emit_asm(@nospecialize(job::CompilerJob), ir::LLVM.Module,
 
     return code, (;)
 end
+@public emit_asm

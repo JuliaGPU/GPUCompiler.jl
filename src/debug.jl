@@ -1,15 +1,21 @@
 # tools for dealing with compiler debug information
 
-# generate a pseudo-backtrace from LLVM IR instruction debug information
-#
-# this works by looking up the debug information of the instruction, and inspecting the call
-# sites of the containing function. if there's only one, repeat the process from that call.
-# if there are several, the backtrace ends with a "multiple call sites" frame (`caller_chains`
-# lists those calls). finally, the debug information is converted to a Julia stack trace.
+"""
+    backtrace(inst::LLVM.Instruction)::StackTraces.StackTrace
+
+The Julia backtrace of an instruction, for use in error messages. It continues in the caller of
+the function that contains the instruction, as long as that is called from a single location,
+only considering calls with debug information. If there are several, the backtrace ends with a
+frame that says so.
+"""
 function backtrace(inst::LLVM.Instruction, bt = StackTraces.StackFrame[])
+    # look up the debug information of the instruction, and inspect the call sites of the
+    # containing function. if there's only one, repeat the process from that call. if there are
+    # several, `caller_chains` lists those calls.
     trace!(bt, inst)
     return bt
 end
+@public backtrace
 
 # the walk of `backtrace`, returning the function with several call sites it ended at, if any
 function trace!(bt, inst::LLVM.Instruction)

@@ -24,6 +24,52 @@ Instead, you should use one of the packages that builds on GPUCompiler.jl, such
 as [CUDA.jl](https://github.com/JuliaGPU/CUDA.jl), [AMDGPU.jl](https://github.com/JuliaGPU/AMDGPU.jl), [Reactant.jl](https://github.com/EnzymeAD/Reactant.jl), [Metal.jl](https://github.com/JuliaGPU/Metal.jl), [oneAPI.jl](https://github.com/JuliaGPU/oneAPI.jl), or [OpenCL.jl](https://github.com/JuliaGPU/OpenCL.jl).
 
 
+## Interface
+
+GPUCompiler's interface consists of the documented uses of its exported and `public` names. Other
+functions are internal, without a guarantee of compatibility. Back-ends work with three groups:
+
+- **Targets** describe the code to generate. Most back-ends use one from GPUCompiler, such as
+  `PTXCompilerTarget`, but packages can define a subtype of `AbstractCompilerTarget` and
+  implement `llvm_triple`, `llvm_machine` and similar functions for it.
+- **Back-ends** define a subtype of `AbstractCompilerParams`, and add methods for their
+  `CompilerJob`s to functions that describe the platform (most need `runtime_module`; others
+  include `method_tables`, `kernel_state_type` and `uses_exception_sites`) or that process the
+  code (see below).
+- **Launching a kernel** involves calling GPUCompiler: `cached_lookup` to reuse the kernel that an
+  earlier launch looked up, `cached_results` to find what was compiled for a job before, possibly
+  in another session, and `compile` if there is nothing. Call `run_compile_hook`
+  whenever looking up a kernel, so that reflection also sees cached ones. Loading the code involves
+  `resolved_relocations` or `resolved_relocation_table`, which return the addresses it needs. For
+  reflection, there are `code_llvm` and similar functions.
+
+Functions that process the code run in the following order:
+
+| Function | Runs | On |
+|:---------|:-----|:---|
+| `prepare_job!` | before generating code | every job |
+| `finish_module!` | after generating LLVM IR | every job |
+| `link_libraries!` | before linking device libraries, and again after lowering allocations (if optimizing, and not using Julia's runtime) | top-level jobs with `libraries` |
+| `prepare_device_ir!` | after linking, and again when more code is linked later | top-level jobs, library functions |
+| `finish_linked_module!` | after `prepare_device_ir!`, before optimization | top-level jobs |
+| `legalize_device_ir!` | after optimizing Julia's code (if optimizing), before lowering allocations | top-level jobs with `libraries`, library functions |
+| `optimize_module!` | after the optimization pipeline | top-level jobs with `optimize` |
+| `finish_ir!` | before validation and generating machine code | top-level jobs, and other kernels in their module |
+| `validate_ir` | after GPUCompiler's own checks | top-level jobs with `validate` |
+
+Names like `libraries` refer to options of the `CompilerConfig`. A job is top-level unless it is
+compiled as part of another one, like the functions of the GPU runtime and those requested with
+`deferred_codegen`.
+
+Some of these functions also have a method for the target. A back-end's method replaces that
+one, so it should usually call it using `invoke`. See the docstring of `finish_module!` for an
+example.
+
+Some packages need more control, and use or override internals such as `emit_llvm`, `mcgen`,
+`optimize!` or the functions that build the optimization pipeline. Please open an issue if the
+interface lacks something you need.
+
+
 ## Development
 
 ### Device libraries

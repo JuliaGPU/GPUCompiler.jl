@@ -124,6 +124,8 @@ What a relocation record points at, and hence how it is lowered:
   materialized box (see `materialize_box!`).
 """
 @enum RelocationSiteKind SlotSite InteriorSite
+@doc (@doc RelocationSiteKind) SlotSite
+@doc (@doc RelocationSiteKind) InteriorSite
 
 """
     Relocation(kind, name, offset, target)
@@ -216,9 +218,12 @@ function relocation_index(records::Vector{Relocation}, key::Tuple{String,Int})
     return lo, false
 end
 
-# Record `rec`, keeping `records` sorted. A record for the same word must agree on
-# everything but is otherwise accepted, so that linking two modules that both reference a
-# value merges their metadata.
+"""
+    add_relocation!(relocs::Relocations, rec::Relocation)
+
+Add a record to `relocs`. Throws an error if there is a record for the same word that differs,
+so that loaders can use this to check that the objects they combine agree.
+"""
 function add_relocation!(relocs::Relocations, rec::Relocation)
     check_mutable(relocs, "add to")
     records = relocs.records
@@ -236,6 +241,7 @@ function add_relocation!(relocs::Relocations, rec::Relocation)
     return rec
 end
 
+@public add_relocation!
 add_relocation!(relocs::Relocations, kind::RelocationSiteKind, name::String, offset::Int,
                 target::RelocationTarget) =
     add_relocation!(relocs, Relocation(kind, name, offset, target))
@@ -349,19 +355,25 @@ function site_name!(sites::Dict{String,Any}, gv_name::AbstractString, @nospecial
     return name
 end
 
-# A namespace for this job's relocation site names, which keeps them apart from those of the
-# runtime functions linked into the same module. Names are only unique within a module: jobs
-# can share a namespace (it does not cover the world age or the compiler configuration), and
-# their names are derived from hashes. Whoever combines modules or objects must check that
-# the names they share agree, as `add_relocation!` does.
-#
-# The job's entry name is the natural discriminator, but it is only fixed later in `irgen`, and
-# for an unnamed non-kernel job it would carry Julia's per-session codegen counter. Derive the
-# same name deterministically instead: the configured name if there is one, otherwise the
-# mangled signature (which is literally the entry name for kernels).
+"""
+    relocation_namespace(job::CompilerJob)::String
+
+A prefix for the names of this job's relocations, which keeps them apart from those of the
+runtime functions linked into the same module. It has to be the same in every session.
+
+Names are only unique within a module: jobs can share a namespace (the default does not cover
+the world age or the compiler configuration), and their names are derived from hashes. Whoever
+combines modules or objects must check that the names they share agree, as `add_relocation!`
+does. Back-ends that combine jobs that only differ in their parameters should include those.
+"""
 relocation_namespace(@nospecialize(job::CompilerJob)) =
+    # The job's entry name is the natural discriminator, but it is only fixed later in
+    # `irgen`, and for an unnamed non-kernel job it would carry Julia's per-session codegen
+    # counter. Derive the same name deterministically instead: the configured name if there is
+    # one, otherwise the mangled signature (which is literally the entry name for kernels).
     job.config.name !== nothing ? safe_name(job.config.name) :
                                   mangle_sig(job.source.specTypes)
+@public relocation_namespace
 
 # Site names are used as symbols by loaders, so they must survive every back-end's assembler
 # (`ptxas` in particular rejects anything outside `[A-Za-z0-9_$]`); `safe_name` guarantees that

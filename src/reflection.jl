@@ -192,6 +192,12 @@ function descend(mi::MethodInstance; kwargs...)
     Base.invokelatest(f, mi; kwargs...)
 end
 
+"""
+    code_lowered(job; kwargs...)
+
+The lowered Julia IR of the given compiler job. Supports the keyword arguments of
+`InteractiveUtils.code_lowered`.
+"""
 function code_lowered(@nospecialize(job::CompilerJob); kwargs...)
     code_lowered_by_mi(job.source; job.world, kwargs...)
 end
@@ -200,6 +206,12 @@ end
 # caller's world (where the `IO` and the methods to print to it are defined). Interactive
 # reflection runs Cthulhu in the latest world, with the interpreter the job compiles with.
 
+"""
+    code_typed(job; interactive=false, kwargs...)
+
+The typed Julia IR of the given compiler job, as inferred for the device. Supports the keyword
+arguments of `InteractiveUtils.code_typed`. With `interactive`, Cthulhu.jl shows the code.
+"""
 function code_typed(@nospecialize(job::CompilerJob); interactive::Bool=false, kwargs...)
     if interactive
         interp = invoke_compiler(get_interpreter, job)
@@ -212,6 +224,13 @@ end
 code_typed_unprinted(@nospecialize(job::CompilerJob); kwargs...) =
     code_typed_by_mi(job.source; interp=Dynamic.get_interpreter(job), kwargs...)
 
+"""
+    code_warntype([io], job; interactive=false, kwargs...)
+
+Prints the typed Julia IR of the given compiler job to `io` (default `stdout`), highlighting
+types that are not concrete. Supports the keyword arguments of
+`InteractiveUtils.code_warntype`. With `interactive`, Cthulhu.jl shows the code.
+"""
 function code_warntype(io::IO, @nospecialize(job::CompilerJob); interactive::Bool=false,
                        kwargs...)
     if interactive
@@ -305,15 +324,14 @@ code_llvm(@nospecialize(job::CompilerJob); kwargs...) = code_llvm(stdout, job; k
 code_llvm(io::IO, @nospecialize(job); kwargs...) = throw(unsupported_reflection(:code_llvm, job))
 
 """
-    code_native([io], f, types; cap::VersionNumber, kernel=false, raw=false)
+    code_native([io], job; raw=false, dump_module=false)
 
 Prints the native assembly generated for the given compiler job to `io` (default `stdout`).
 
 The following keyword arguments are supported:
 
-- `cap` which device to generate code for
-- `kernel`: treat the function as an entry-point kernel
-- `raw`: return the raw code including all metadata
+- `raw`: include debug information
+- `dump_module`: display the entire module instead of just the function
 
 See also: [`@device_code_native`](@ref), `InteractiveUtils.code_llvm`
 """
@@ -566,3 +584,7 @@ macro device_code(ex...)
     end
     emit_hooked_compilation(hook, ex...)
 end
+
+@public code_lowered, code_typed, code_warntype, code_llvm, code_native
+@public @device_code_lowered, @device_code_typed, @device_code_warntype
+@public @device_code_llvm, @device_code_native, @device_code

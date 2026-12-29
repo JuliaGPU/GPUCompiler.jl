@@ -2,6 +2,12 @@
 
 export KernelError, InternalCompilerError
 
+"""
+KernelError(job::CompilerJob, message::String, help=nothing)
+
+Thrown when a function can't be compiled as a kernel, e.g., because of the type of an argument.
+`help` replaces the generic advice in the error message.
+"""
 struct KernelError <: Exception
     job::CompilerJob
     message::String
@@ -25,6 +31,11 @@ end
 Base.show(io::IO, err::KernelError) = showerror(io, err)
 
 
+"""
+InternalCompilerError
+
+Thrown when compiling a job fails because of a bug in GPUCompiler or a back-end.
+"""
 struct InternalCompilerError <: Exception
     job::CompilerJob
     message::String
