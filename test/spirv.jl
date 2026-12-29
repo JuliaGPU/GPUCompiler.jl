@@ -854,6 +854,72 @@ end
     end
 end
 
+@testset "odd-width integers" begin
+    # SPIR-V doesn't have integers whose width is not a power of two, and the back-ends
+    # miscompile them or crash
+    p(T) = opaque_ptrs ? "ptr addrspace(1)" : "$T addrspace(1)*"
+    mod = @eval module $(gensym())
+        # InstCombine turns `bitreverse(x << 1)` into a reversal of an `i63` (use the intrinsic
+        # directly: LLVM doesn't do so on every Julia version)
+        rev63(x) = Base.llvmcall(("""
+            declare i63 @llvm.bitreverse.i63(i63)
+            define i64 @entry(i64 %x) #0 {
+              %t = trunc i64 %x to i63
+              %r = call i63 @llvm.bitreverse.i63(i63 %t)
+              %z = zext i63 %r to i64
+              ret i64 %z
+            }
+            attributes #0 = { alwaysinline }""", "entry"), UInt64, Tuple{UInt64}, x)
+        reverse_bits(p, x) = (unsafe_store!(p, rev63(x)); return)
+
+        # a store of 3 bytes should not overwrite the fourth
+        store24(p, x) = Base.llvmcall(($("""
+            define void @entry($(p("i8")) %p, i32 %x) #0 {
+              %t = trunc i32 %x to i24
+              $(opaque_ptrs ? "" : "%q = bitcast i8 addrspace(1)* %p to i24 addrspace(1)*")
+              store i24 %t, $(p("i24")) $(opaque_ptrs ? "%p" : "%q"), align 4
+              ret void
+            }
+            attributes #0 = { alwaysinline }"""), "entry"), Nothing,
+            Tuple{Core.LLVMPtr{UInt8,1},UInt32}, p, x)
+        store_bytes(p, x) = (store24(p, x); return)
+    end
+
+    tt = Tuple{Ptr{UInt64}, UInt64}
+    @test @filecheck begin
+        @check_not "i63"
+        @check "[[REV:%.+]] = call i64 @llvm.bitreverse.i64"
+        @check "lshr i64 [[REV]], 1"
+        SPIRV.code_llvm(mod.reverse_bits, tt; backend, kernel=true)
+    end
+    @test SPIRV.code_native(devnull, mod.reverse_bits, tt; backend, kernel=true) === nothing
+    # LLVM's back-end cannot reverse an `i63` with this extension either
+    extensions = "+SPV_ALTERA_arbitrary_precision_integers"
+    @test SPIRV.code_native(devnull, mod.reverse_bits, tt; backend, extensions, kernel=true) === nothing
+
+    tt = Tuple{Core.LLVMPtr{UInt8,1}, UInt32}
+    @test @filecheck begin
+        @check_not "store i24"
+        @check "store i16"
+        @check "i64 2"
+        @check "store i8"
+        SPIRV.code_llvm(mod.store_bytes, tt; backend, kernel=true)
+    end
+    @test SPIRV.code_native(devnull, mod.store_bytes, tt; backend, kernel=true) === nothing
+
+    # there is no wider type to promote these to
+    @dispose ctx=Context() begin
+        wide = parse(LLVM.Module, """
+            define i64 @f(i64 %x) {
+              %z = zext i64 %x to i65
+              %s = lshr i65 %z, 1
+              %t = trunc i65 %s to i64
+              ret i64 %t
+            }""")
+        @test !GPUCompiler.legalize_odd_width_integers!(wide; max_width=64)
+    end
+end
+
 @testset "nested insertvalue" begin
     # Intel's graphics compiler drops fields when legalizing aggregates built by nested
     # `insertvalue`s, so these are flattened for that driver (JuliaGPU/OpenCL.jl#502)
