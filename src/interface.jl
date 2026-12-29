@@ -9,6 +9,7 @@
 #
 # further customization should be put in a concrete instance of the AbstractCompilerParams
 # type, and can be used to customize interfaces defined on CompilerJob.
+# generic code should call the ones that back-ends extend through the `Hooks` module below.
 
 
 ## target
@@ -544,9 +545,7 @@ end
 ```
 """
 function invoke_compiler(f, @nospecialize(job::CompilerJob), args...; kwargs...)
-    # without the barrier, inference of this call makes callers depend on the methods of
-    # `compiler_world`, which other back-ends add to
-    world = Base.inferencebarrier(compiler_world)(job)::Union{Nothing,FrozenWorld}
+    world = Hooks.compiler_world(job)
     if world === nothing
         Base.invoke_in_world(tls_world_age(), f, job, args...; kwargs...)
     else
@@ -1038,9 +1037,9 @@ also gives inference a different interpreter type, so the back-end doesn't share
 inference code that GPUCompiler precompiles.
 """
 method_table_view(@nospecialize(config::CompilerConfig), world::UInt) =
-    stack_method_tables(world, method_tables(config)..., SHARED_METHOD_TABLE)
+    stack_method_tables(world, Hooks.method_tables(config)..., SHARED_METHOD_TABLE)
 method_table_view(@nospecialize(job::CompilerJob)) =
-    stack_method_tables(job.world, method_tables(job)..., SHARED_METHOD_TABLE)
+    stack_method_tables(job.world, Hooks.method_tables(job)..., SHARED_METHOD_TABLE)
 @public method_table_view
 
 # the inference parameters to use when constructing the GPUInterpreter
@@ -1182,3 +1181,29 @@ finish_ir!(@nospecialize(job::CompilerJob), mod::LLVM.Module, entry::LLVM.Functi
 # `record_callers!`)
 validate_ir(@nospecialize(job::CompilerJob), mod::LLVM.Module) = IRError[]
 validate_ir(@nospecialize(job::CompilerJob), mod::LLVM.Module, callers) = validate_ir(job, mod)
+
+
+## calling back-end hooks
+
+# most functions above only have one or two methods here, which inference looks at when it
+# doesn't know the type of the job. calling them directly would hence invalidate the
+# precompiled compiler whenever a back-end adds a method. these versions, which are for
+# calling only, hide the call from inference.
+module Hooks
+    using ..GPUCompiler: GPUCompiler, FrozenWorld, LLVM
+
+    for (hook, T) in [
+            :compiler_world        => Union{Nothing,FrozenWorld},
+            :llvm_targetinfo       => Union{Nothing,LLVM.AbstractTargetTransformInfo},
+            :runtime_module        => Module,
+            :method_tables         => Tuple{Vararg{Core.MethodTable}},
+            :kernel_state_type     => Type,
+            :uses_exception_sites  => Bool,
+            :relocation_lowering   => Symbol,
+            :relocation_namespace  => String,
+            :link_libraries!       => Any,
+            :finish_linked_module! => Any,
+            :legalize_device_ir!   => Any]
+        @eval @inline $hook(args...) = Base.inferencebarrier(GPUCompiler.$hook)(args...)::$T
+    end
+end

@@ -74,7 +74,7 @@ optimize_julia_ir!(@nospecialize(job::CompilerJob), mod::LLVM.Module, relocs::Re
 
 function run_pipeline!(build, @nospecialize(job::CompilerJob), mod::LLVM.Module,
                        relocs::Relocations)
-    tti = llvm_targetinfo(job.config.target)
+    tti = Hooks.llvm_targetinfo(job.config.target)
     with_llvm_machine(job.config.target) do tm
         @dispose pb=PassBuilder() begin
             tti === nothing || LLVM.target_transform_info!(pb, tti)
@@ -693,7 +693,7 @@ function (self::LinkLibraries)(mod::LLVM.Module)
 
     # The optimizer and imported code can introduce calls that only the back-end's
     # legacy linker knows how to resolve.
-    link_libraries!(self.job, mod)
+    Hooks.link_libraries!(self.job, mod)
     return true
 end
 GPULinkLibrariesPass(job) = ModulePass("GPULinkLibraries", LinkLibraries(job))

@@ -37,9 +37,9 @@ end
 
 # code for the host, which shouldn't see the overlays for devices
 method_table_view(@nospecialize(config::CompilerConfig{NativeCompilerTarget}), world::UInt) =
-    stack_method_tables(world, method_tables(config)...)
+    stack_method_tables(world, Hooks.method_tables(config)...)
 method_table_view(@nospecialize(job::CompilerJob{NativeCompilerTarget})) =
-    stack_method_tables(job.world, method_tables(job)...)
+    stack_method_tables(job.world, Hooks.method_tables(job)...)
 
 # LLVM's CPU back-ends only distinguish the system scope from `singlethread`, and X86 even
 # treats other scopes like `singlethread`, so use the system scope for them, like Clang does

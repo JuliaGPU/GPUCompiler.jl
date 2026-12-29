@@ -371,7 +371,7 @@ namespaced_name(namespace::String, base::AbstractString) = namespace * "_" * bas
 function collect_julia_value_relocations!(@nospecialize(job::CompilerJob), mod::LLVM.Module,
                                          gv_to_value::Dict{String, Ptr{Cvoid}})
     relocs = Relocations()
-    namespace = relocation_namespace(job)
+    namespace = Hooks.relocation_namespace(job)
     sites = Dict{String,Any}()
     mod_gvs = mod.globals
 
@@ -732,7 +732,7 @@ end
 function collect_cglobal_relocations!(@nospecialize(job::CompilerJob), mod::LLVM.Module,
                                      relocs::Relocations)
     changed = false
-    namespace = relocation_namespace(job)
+    namespace = Hooks.relocation_namespace(job)
 
     for f in [collect(mod.functions); collect(mod.globals)]
         is_cglobal_candidate(f, relocs) || continue
@@ -840,7 +840,7 @@ end
 # rather than overriding this.
 function lower_relocations!(@nospecialize(job::CompilerJob), mod::LLVM.Module,
                             relocs::Relocations)
-    strategy = relocation_lowering(job)
+    strategy = Hooks.relocation_lowering(job)
     if strategy === :bake
         bake_relocations!(mod, relocs)
     elseif strategy === :patch
@@ -1176,7 +1176,7 @@ function emit_table_relocations!(@nospecialize(job::CompilerJob), mod::LLVM.Modu
     # Table addresses may be in a different address space from the original slots.
     # Let LLVM propagate that space through the existing PHIs, selects and casts.
     @dispose pb=PassBuilder() begin
-        tti = llvm_targetinfo(job.config.target)
+        tti = Hooks.llvm_targetinfo(job.config.target)
         tti === nothing || LLVM.target_transform_info!(pb, tti)
         add!(pb, FunctionPassManager()) do fpm
             add!(fpm, InferAddressSpacesPass())

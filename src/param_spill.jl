@@ -272,7 +272,7 @@ function spill_params!(@nospecialize(job::CompilerJob), mod::LLVM.Module, entry:
     # into a parameter of (a struct containing) the aggregate type.
     byval_types = Vector{Union{Nothing,LLVMType}}(nothing, length(ft.parameters))
     slots = Tuple{Int,Int}[]
-    state = kernel_state_type(job)
+    state = Hooks.kernel_state_type(job)
     if state !== Nothing
         T_state = convert(LLVMType, state)
         push!(slots, (LLVM.abi_size(dl, T_state), LLVM.abi_alignment(dl, T_state)))

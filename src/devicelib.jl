@@ -74,7 +74,7 @@ Choose libraries using only `job.config`. Redefining a Julia method affects subs
 compilations, but doesn't invalidate kernels that already include it.
 """
 device_libraries(@nospecialize(job::CompilerJob)) =
-    uses_julia_runtime(job) ? () : (runtime_library(runtime_module(job)),)
+    uses_julia_runtime(job) ? () : (runtime_library(Hooks.runtime_module(job)),)
 
 @public DeviceLibrary, JuliaLibrary, BitcodeLibrary, DeviceLibraryMethod
 @public device_libraries, runtime_library
@@ -219,7 +219,7 @@ function legalize_library_function(@nospecialize(job::CompilerJob),
                                    relocs::Relocations, opt_level::Union{Nothing,Int})
     prepare_device_ir!(job, mod)
     opt_level === nothing || optimize_julia_ir!(job, mod, relocs; opt_level)
-    legalize_device_ir!(job, mod)
+    Hooks.legalize_device_ir!(job, mod)
     f = get(mod.functions, method.llvm_name, nothing)
     (f === nothing || isdeclaration(f)) &&
         error("Legalizing device-library function '$(method.name)' removed its definition")
@@ -377,7 +377,7 @@ end
 # Return whether legalization pulled in definitions that need further optimization.
 function legalize_and_link!(@nospecialize(job::CompilerJob), mod::LLVM.Module,
                             relocs::Relocations)
-    legalize_device_ir!(job, mod)
+    Hooks.legalize_device_ir!(job, mod)
 
     definitions() = Iterators.flatten((Iterators.filter(!isdeclaration, mod.functions),
                                        Iterators.filter(!isdeclaration, mod.globals),

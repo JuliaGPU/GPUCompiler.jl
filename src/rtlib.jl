@@ -104,7 +104,7 @@ end
 @locked function load_runtime(@nospecialize(job::CompilerJob))
     mod = LLVM.Module("GPUCompiler run-time library")
     relocs = Relocations()
-    for lib in (core_runtime_library(), runtime_library(runtime_module(job))),
+    for lib in (core_runtime_library(), runtime_library(Hooks.runtime_module(job))),
         method in lib.methods
         bitcode, f_relocs = library_function(job, method; legalized=false)
         link_relocatable!(mod, relocs, parse(LLVM.Module, MemoryBuffer(bitcode)), f_relocs)

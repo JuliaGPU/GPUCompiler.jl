@@ -605,7 +605,7 @@ end
 
     if job.config.toplevel && job.config.libraries
         @tracepoint "Library linking" begin
-            @tracepoint "target libraries" link_libraries!(job, ir)
+            @tracepoint "target libraries" Hooks.link_libraries!(job, ir)
             @tracepoint "device libraries" link_device_libraries!(job, ir, relocations;
                                                                   legalized=false)
         end
@@ -648,11 +648,11 @@ end
             end
 
             prepare_device_ir!(job, ir)
-            finish_linked_module!(job, ir)
+            Hooks.finish_linked_module!(job, ir)
             lower_syncscopes!(job, ir)
 
             # Resolve early so optimization sees concrete values.
-            resolve_early = resolve_relocations && relocation_lowering(job) === :bake
+            resolve_early = resolve_relocations && Hooks.relocation_lowering(job) === :bake
             if resolve_early
                 prune_dead_relocations!(ir, relocations)
                 bake_relocations!(ir, relocations)
@@ -746,7 +746,7 @@ function finish_llvm!(@nospecialize(job::CompilerJob), ir::LLVM.Module, entry_fn
             end
 
             # back-ends that inline throwing code into kernels did this during `finish_ir!`
-            if uses_exception_sites(job)
+            if Hooks.uses_exception_sites(job)
                 finalize_exception_sites!(job, ir)
                 merge_exception_sites!(job, ir)
                 exception_sites = take_exception_sites!(ir)
@@ -778,7 +778,7 @@ function finish_llvm!(@nospecialize(job::CompilerJob), ir::LLVM.Module, entry_fn
     # fully-resolved `:llvm` result; its loads are collected and resolved in
     # `prepare_execution!`, which remains an idempotent safety net for the other strategies
     # (and for direct `emit_asm` callers).
-    if job.config.toplevel && relocation_lowering(job) !== :bake
+    if job.config.toplevel && Hooks.relocation_lowering(job) !== :bake
         @tracepoint "cglobal relocations" begin
             collect_cglobal_relocations!(job, ir, relocations)
             prune_dead_relocations!(ir, relocations)
@@ -789,17 +789,10 @@ function finish_llvm!(@nospecialize(job::CompilerJob), ir::LLVM.Module, entry_fn
         @tracepoint "verification" verify(ir)
     end
 
-    # XXX: before Julia 1.13.5, the precompiled keyword wrapper of `emit_llvm` can keep
-    #      the return type inferred while `uses_exception_sites` only had its fallback, so
-    #      callers drop `exception_sites` after a back-end defines its own method. hiding
-    #      the call from inference makes the return type cover both shapes of the metadata.
-    #      fixed by JuliaLang/julia#64702.
-    @static if VERSION < v"1.13.5"
-        with_sites = job.config.toplevel &&
-                     Base.inferencebarrier(uses_exception_sites(job))::Bool
-    else
-        with_sites = job.config.toplevel && uses_exception_sites(job)
-    end
+    # hiding this call also makes the return type cover both shapes of the metadata. before
+    # Julia 1.13.5 (JuliaLang/julia#64702), callers could otherwise drop `exception_sites`
+    # after a back-end defines its own method.
+    with_sites = job.config.toplevel && Hooks.uses_exception_sites(job)
     if with_sites
         return ir, (; entry, compiled, relocations, exception_sites, param_spill)
     end

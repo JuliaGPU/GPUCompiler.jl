@@ -62,6 +62,20 @@
     @test ok
 end
 
+# whether the code that was compiled for the only specialization of a function is still valid
+isvalid_code = raw"""
+        function isvalid_code((f, types))
+            mi = only(Base.specializations(only(methods(f, types))))
+            isdefined(mi, :cache) || return false
+            code = mi.cache
+            while code.max_world != typemax(UInt)
+                isdefined(code, :next) || return false
+                code = code.next
+            end
+            return true
+        end
+    """
+
 @testset "extending Base functions does not invalidate the compiler" begin
     # Packages extend `show(::IO, ::Type)`, which should not invalidate the compiler just
     # because it prints types in, e.g., error messages. That happens when those types are not
@@ -69,7 +83,7 @@ end
     # functions that packages extend, like `startswith` (Tables.jl), `!=` (ReverseDiff.jl),
     # `convert` to tuples (which errors are), `merge` (DataStructures.jl), or `sizeof` of types
     # (FortranFiles.jl).
-    script = raw"""
+    script = isvalid_code * raw"""
         using GPUCompiler, LLVM
 
         # a front-end that sets options that inference doesn't know
@@ -132,16 +146,6 @@ end
         # tested separately, as Julia's compiler, which this calls, depends on the other
         # functions that are extended below
         irgen_fn = ((jobs,) -> GPUCompiler.irgen(jobs[1]), (Vector{CompilerJob},))
-        function isvalid_code((f, types))
-            mi = only(Base.specializations(only(methods(f, types))))
-            isdefined(mi, :cache) || return false
-            code = mi.cache
-            while code.max_world != typemax(UInt)
-                isdefined(code, :next) || return false
-                code = code.next
-            end
-            return true
-        end
         for (name, (f, types)) in [functions; "irgen" => irgen_fn]
             precompile(f, types) && isvalid_code((f, types)) || error("$name does not compile")
         end
@@ -180,6 +184,67 @@ end
 
         isempty(invalidated) || println(stderr, "invalidated: ", join(invalidated, ", "))
         exit(isempty(invalidated) ? 0 : 1)
+        """
+    cmd = `$(Base.julia_cmd()) --code-coverage=none --startup-file=no
+           --project=$(Base.active_project()) -e $script`
+    @test success(pipeline(cmd; stdout, stderr))
+end
+
+@testset "defining a back-end does not invalidate the compiler" begin
+    # Back-ends, and packages like Enzyme.jl, add methods to functions that the compiler calls
+    # with a job of unknown type.
+    script = isvalid_code * raw"""
+        using GPUCompiler, LLVM
+
+        const Jobs = Vector{CompilerJob}
+        const Relocations = GPUCompiler.Relocations
+        functions = [
+            "get_interpreter" => (jobs -> GPUCompiler.get_interpreter(jobs[1]), (Jobs,)),
+            "irgen" => (jobs -> GPUCompiler.irgen(jobs[1]), (Jobs,)),
+            "emit_llvm" => (jobs -> GPUCompiler.emit_llvm(jobs[1]), (Jobs,)),
+            "optimize!" =>
+                ((jobs, mod, relocs) ->
+                    GPUCompiler.optimize!(jobs[1], mod, relocs; opt_level=2),
+                 (Jobs, LLVM.Module, Relocations)),
+            "legalize_and_link!" =>
+                ((jobs, mod, relocs) -> GPUCompiler.legalize_and_link!(jobs[1], mod, relocs),
+                 (Jobs, LLVM.Module, Relocations)),
+            "load_runtime" => (jobs -> GPUCompiler.load_runtime(jobs[1]), (Jobs,)),
+            "lower_relocations!" =>
+                ((jobs, mod, relocs) -> GPUCompiler.lower_relocations!(jobs[1], mod, relocs),
+                 (Jobs, LLVM.Module, Relocations)),
+        ]
+        for (name, (f, types)) in functions
+            precompile(f, types) && isvalid_code((f, types)) || error("$name does not compile")
+        end
+
+        struct Target <: AbstractCompilerTarget end
+        struct Params <: AbstractCompilerParams end
+        const Job = CompilerJob{Target,Params}
+        Base.Experimental.@MethodTable(method_table)
+        for (hook, def) in [
+                :llvm_targetinfo => :(GPUCompiler.llvm_targetinfo(::Target) = nothing),
+                :runtime_module => :(GPUCompiler.runtime_module(::Job) = Main),
+                :method_tables =>
+                    quote
+                        GPUCompiler.method_tables(::CompilerConfig{Target,Params}) =
+                            (method_table,)
+                        GPUCompiler.method_tables(::Job) = (method_table,)
+                    end,
+                :kernel_state_type => :(GPUCompiler.kernel_state_type(::Job) = Int),
+                :uses_exception_sites => :(GPUCompiler.uses_exception_sites(::Job) = true),
+                :relocation_lowering => :(GPUCompiler.relocation_lowering(::Job) = :patch),
+                :relocation_namespace => :(GPUCompiler.relocation_namespace(::Job) = ""),
+                :link_libraries! =>
+                    :(GPUCompiler.link_libraries!(::Job, ::LLVM.Module) = nothing),
+                :finish_linked_module! =>
+                    :(GPUCompiler.finish_linked_module!(::Job, ::LLVM.Module) = nothing),
+                :legalize_device_ir! =>
+                    :(GPUCompiler.legalize_device_ir!(::Job, ::LLVM.Module) = nothing)]
+            eval(def)
+            invalidated = [name for (name, f) in functions if !isvalid_code(f)]
+            isempty(invalidated) || error("$hook invalidated ", join(invalidated, ", "))
+        end
         """
     cmd = `$(Base.julia_cmd()) --code-coverage=none --startup-file=no
            --project=$(Base.active_project()) -e $script`
