@@ -154,6 +154,28 @@ end
     end
 end
 
+@testset "lower bounds checks in loops" begin
+    # libNVVM segfaults if the exit from such a loop is weighted as unlikely
+    mod = @eval module $(gensym())
+        function checked(out::Ptr{Float32}, a::Ptr{Float32}, start::Int, stop::Int)
+            acc = 0f0
+            for i in start:stop
+                i > 0 || throw(BoundsError())
+                acc += unsafe_load(a, i)
+            end
+            unsafe_store!(out, acc)
+            return
+        end
+    end
+    for cap in (v"7.5", v"10.0")
+        @test @filecheck begin
+            @check ".visible .entry"
+            PTX.code_native(mod.checked, Tuple{Ptr{Float32},Ptr{Float32},Int,Int};
+                            backend=:nvvm, cap, kernel=true)
+        end
+    end
+end
+
 @testset "unsupported architecture" begin
     @test_throws "does not support compute_50" PTX.code_native(devnull, mod.kernel,
         Tuple{Ptr{Float32},Float32}; backend=:nvvm, cap=v"5.0")

@@ -642,6 +642,7 @@ end
 # make a module acceptable to libNVVM, which otherwise accepts the same IR as NVPTX
 function legalize_nvvm!(mod::LLVM.Module; lto::Bool=false)
     lower_approx_math!(mod)
+    drop_branch_weights!(mod)
 
     # libNVVM requires a version, which libraries like libdevice carry, possibly repeatedly.
     # a module with debug info also needs the version of the debug metadata, or libNVVM
@@ -677,6 +678,17 @@ function legalize_nvvm!(mod::LLVM.Module; lto::Bool=false)
     if lto
         kernels = filter(f -> f.callconv == LLVM.CallConv.PTXKernel, collect(mod.functions))
         union!(mod.used, kernels)
+    end
+    return mod
+end
+
+# WORKAROUND: libNVVM from CUDA 13.4 and 13.5 segfaults on loops with a 64-bit induction
+# variable whose lower bounds check exits to `unreachable` code, if branch weights say that
+# exit is very unlikely. Julia and `annotate_throw_branches!` add such weights.
+function drop_branch_weights!(mod::LLVM.Module)
+    for f in mod.functions, bb in f.blocks
+        md = LLVM.metadata(LLVM.terminator(bb))
+        haskey(md, LLVM.MD_prof) && delete!(md, LLVM.MD_prof)
     end
     return mod
 end
