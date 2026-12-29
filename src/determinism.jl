@@ -163,7 +163,8 @@ function normalize_metadata!(@nospecialize(md), visited::Set{LLVM.MDNode}, codeg
         if op isa LLVM.MDString
             str = convert(String, op)
             occursin(codegen_name, str) || continue
-            new = replacement === nothing ? normalize(str) : replacement
+            # (not inferred when compiled for any `normalize` function)
+            new = (replacement === nothing ? normalize(str) : replacement)::String
             new == str || (md.operands[i] = LLVM.MDString(new))
         elseif op isa LLVM.MDNode
             normalize_metadata!(op, visited, codegen_name, normalize)
@@ -202,7 +203,7 @@ function normalize_julia_symbol_names!(mod::LLVM.Module)
     normalize(str::AbstractString) = replace(str, codegen_name => deterministic)
     # (unspecialized, and with `LLVM.name` rather than the `name` property, so that this is
     # compiled once rather than for every type of instruction)
-    rename!(@nospecialize(value)) = let str = LLVM.name(value)
+    rename!(@nospecialize(value::LLVM.Value)) = let str = LLVM.name(value)
         occursin(codegen_name, str) && LLVM.name!(value, normalize(str))
     end
 
