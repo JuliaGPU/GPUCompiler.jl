@@ -920,6 +920,40 @@ end
     end
 end
 
+@testset "wide integers" begin
+    mod = @eval module $(gensym())
+        # these loops are replaced by their closed form, which ScalarEvolution computes in more
+        # than 64 bits (to divide, e.g., n*(n+1) by 2 without losing the upper bit)
+        function sum1(n)
+            s = 0
+            for i in 1:n
+                s += i
+            end
+            return s
+        end
+        function sum3(n)
+            s = 0
+            for i in 1:n
+                s += i * i * i
+            end
+            return s
+        end
+        mulhi(n) = (widemul(n, n + 1) >> 64) % Int
+        kernel(p, n, f) = (unsafe_store!(p, f(n)); return)
+    end
+
+    for f in (mod.sum1, mod.sum3, mod.mulhi)
+        tt = Tuple{Ptr{Int}, Int, typeof(f)}
+        @test @filecheck begin
+            @check_not "{{i(6[5-9]|[7-9][0-9]|1[0-2][0-9])[^0-9]}}"
+            @check "u_mul_hi"
+            @check_not "{{i(6[5-9]|[7-9][0-9]|1[0-2][0-9])[^0-9]}}"
+            SPIRV.code_llvm(mod.kernel, tt; backend, kernel=true)
+        end
+        @test SPIRV.code_native(devnull, mod.kernel, tt; backend, kernel=true) === nothing
+    end
+end
+
 @testset "nested insertvalue" begin
     # Intel's graphics compiler drops fields when legalizing aggregates built by nested
     # `insertvalue`s, so these are flattened for that driver (JuliaGPU/OpenCL.jl#502)

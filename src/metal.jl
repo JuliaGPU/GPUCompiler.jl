@@ -706,9 +706,12 @@ function lower_air!(@nospecialize(job::CompilerJob{MetalCompilerTarget}), mod::L
         expanded |= expand_three_way_compare!(f)
     end
 
-    # the AGX back-end cannot handle integers whose width is not a power of two (see
-    # `legalize_odd_width_integers!`). run after the cleanup above, as InstCombine would
-    # narrow the promoted operations back, but before merging the byte GEPs this introduces.
+    # the AGX back-end cannot handle arithmetic on integers wider than 64 bits, or integers whose
+    # width is not a power of two (see `src/integers.jl`). run after the cleanup above, as
+    # InstCombine would undo this, but before merging the byte GEPs this introduces.
+    expanded |= expand_wide_integers!(mod) do builder, x, y
+        call_declared!(builder, "air.mul_hi.u.i64", x.value_type, LLVM.Value[x, y])
+    end
     expanded |= legalize_odd_width_integers!(mod)
 
     if expanded

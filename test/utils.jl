@@ -471,6 +471,92 @@ end
     end
 end
 
+# run the expanded operations on the host, comparing with LLVM's own legalization
+@testset "expansion of i$width" for width in (65, 67, 96, 128)
+    T = "i$width"
+    amount = """
+        %m = urem i64 %n, $width
+        %s = zext i64 %m to $T"""
+    binop(op) = "%r = $op $T %a, %b"
+    icmp(pred) = "%c = icmp $pred $T %a, %b\n%r = zext i1 %c to $T"
+    bodies = [binop.(["add", "sub", "mul", "and", "or", "xor"]);
+              icmp.(["eq", "ne", "ult", "ule", "ugt", "uge", "slt", "sle", "sgt", "sge"]);
+              ["$amount\n%r = $op $T %a, %s" for op in ("shl", "lshr", "ashr")];
+              ["%r = $op $T %a, $n" for op in ("shl", "lshr", "ashr") for n in (1, 63, 64)];
+              """
+              %c = icmp ult i64 %n, 128
+              %q = select i1 %c, $T %a, $T 36893488147419103231
+              %r = freeze $T %q"""]
+    # (combining the inputs to use every bit of the operands, and returning either half)
+    ir(body) = """
+        define i64 @entry(i64 %x, i64 %y, i64 %n, i8 %h) {
+        entry:
+          %high = trunc i8 %h to i1
+          %upper = icmp ugt i8 %h, 1
+          %xs = sext i64 %x to $T
+          %yz = zext i64 %y to $T
+          %xh = shl $T %xs, $(width - 64)
+          %a = xor $T %xh, %yz
+          %ys = sext i64 %y to $T
+          br i1 %high, label %other, label %exit
+        other:
+          br label %exit
+        exit:
+          %b = phi $T [ %yz, %entry ], [ %ys, %other ]
+          $body
+          %rh = ashr $T %r, $(width - 64)
+          %lo = trunc $T %r to i64
+          %hi = trunc $T %rh to i64
+          %z = select i1 %upper, i64 %hi, i64 %lo
+          ret i64 %z
+        }"""
+    values = UInt64[0, 1, 2, typemax(UInt64), typemax(Int64), UInt64(1) << 63, 1 << 32,
+                    0x0123456789abcdef]
+    inputs = [(x, y, n, h) for x in values for y in values
+                           for n in UInt64[0, 1, 31, 63, 64, 65, 127, 200] for h in 0x00:0x03]
+    @testset "$body" for body in bodies
+        expanded = Context() do ctx
+            mod = parse(LLVM.Module, ir(body))
+            @test GPUCompiler.expand_wide_integers!(mod) do builder, x, y
+                hi = mul!(builder, zext!(builder, x, LLVM.Int128Type()),
+                          zext!(builder, y, LLVM.Int128Type()))
+                trunc!(builder, lshr!(builder, hi, ConstantInt(LLVM.Int128Type(), 64)),
+                       x.value_type)
+            end
+            @test verify(mod) === nothing
+            string(mod)
+        end
+        body == binop("mul") || @test !occursin(Regex("\\b$T\\b"), expanded)
+        run(ir) = @eval (x, y, n, h) -> Base.llvmcall(($ir, "entry"), UInt64,
+                                                      Tuple{UInt64,UInt64,UInt64,UInt8}, x, y, n, h)
+        f, g = run(ir(body)), run(expanded)
+        @test Base.invokelatest(map, args -> f(args...), inputs) ==
+              Base.invokelatest(map, args -> g(args...), inputs)
+    end
+
+    # freezing a value makes both halves defined
+    for body in ("%q = select i1 undef, $T %a, $T %b", "%q = shl $T %a, $width",
+                 "%q = lshr $T %a, 36893488147419103231")
+        Context() do ctx
+            mod = parse(LLVM.Module, ir("$body\n%r = freeze $T %q"))
+            @test GPUCompiler.expand_wide_integers!((builder, x, y) -> error(), mod)
+            @test verify(mod) === nothing
+            @test !occursin(r"poison|select i1 undef|shl i64 .*, (6[4-9]|[7-9]\d)$"m, string(mod))
+        end
+    end
+
+    # functions with operations that aren't supported are left alone
+    Context() do ctx
+        for body in ("%r = udiv $T %a, 3",
+                     "%w = sext $T %a to i256\n%r = trunc i256 %w to $T")
+            mod = parse(LLVM.Module, ir(body))
+            before = string(mod)
+            @test !GPUCompiler.expand_wide_integers!((args...) -> error(), mod)
+            @test string(mod) == before
+        end
+    end
+end
+
 @testset "elementwise scalarization" begin
     JuliaContext() do ctx
         @dispose mod=parse(LLVM.Module, """
