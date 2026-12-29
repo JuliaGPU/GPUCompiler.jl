@@ -22,8 +22,9 @@ const init_code = quote
 end
 
 testsuite = find_tests(@__DIR__)
-# files that aren't tests: helpers, and an application that is compiled by a separate CI job
-filter!(((name, _),) -> !startswith(name, "helpers/") && !startswith(name, "trim/"), testsuite)
+# files that aren't tests: helpers, a package used by a test, and an application that is
+# compiled by a separate CI job
+filter!(((name, _),) -> !startswith(name, r"helpers/|prebuilt/|trim/"), testsuite)
 args = parse_args(ARGS)
 
 # only decide which tests to run by default here; selecting a test by name runs it regardless.
