@@ -9,6 +9,7 @@
 #
 # further customization should be put in a concrete instance of the AbstractCompilerParams
 # type, and can be used to customize interfaces defined on CompilerJob.
+# to call the functions that back-ends extend, use the `Dynamic` module below.
 
 
 ## target
@@ -26,7 +27,7 @@ llvm_triple(@nospecialize(target::AbstractCompilerTarget)) = error("Not implemen
 # may return nothing if the target is not supported by the active LLVM library.
 # the caller owns the returned target machine; see `with_llvm_machine`.
 function llvm_machine(@nospecialize(target::AbstractCompilerTarget))
-    triple = llvm_triple(target)
+    triple = Dynamic.llvm_triple(target)
 
     t = lookup_target(triple)
     t === nothing && return nothing
@@ -51,7 +52,7 @@ end
 # call `f` with a target machine for `target`, or with `nothing` if there is none, and dispose
 # of the target machine afterwards
 function with_llvm_machine(f, @nospecialize(target::AbstractCompilerTarget))
-    tm = llvm_machine(target)
+    tm = Dynamic.llvm_machine(target)
     tm === nothing && return f(nothing)
     @dispose tm=tm begin
         f(tm)
@@ -90,13 +91,13 @@ code generator does (e.g. libNVVM, or Apple's Metal compiler). It can differ fro
 of the LLVM that optimizes the code, see [`llvm_library`](@ref).
 """
 backend_llvm_version(@nospecialize(target::AbstractCompilerTarget)) =
-    LLVM.version(llvm_library(target))
+    LLVM.version(Dynamic.llvm_library(target))
 @public backend_llvm_version
 
 # the target's datalayout as a string, or `nothing`. always ask the library that optimizes the
 # code, as Julia's code generator already needs the layout the module will have there.
 function llvm_datalayout(target::AbstractCompilerTarget)
-    LLVM.library!(llvm_library(target)) do
+    LLVM.library!(Dynamic.llvm_library(target)) do
         with_llvm_machine(target) do tm
             tm === nothing && return nothing
             LLVM.DataLayout(tm) do dl
@@ -114,7 +115,7 @@ llvm_targetinfo(@nospecialize(target::AbstractCompilerTarget)) = nothing
 # `DataLayout` the caller owns (or `nothing`). they come before the target's own
 # non-integral address spaces (e.g. AMDGPU's), as `RemoveNIPass` removes the first set.
 function julia_datalayout(@nospecialize(target::AbstractCompilerTarget))
-    dl = llvm_datalayout(target)::Union{Nothing,String}
+    dl = Dynamic.llvm_datalayout(target)::Union{Nothing,String}
     dl === nothing && return nothing
     components = split(dl, '-')
     i = something(findfirst(startswith("ni:"), components), length(components) + 1)
@@ -544,9 +545,7 @@ end
 ```
 """
 function invoke_compiler(f, @nospecialize(job::CompilerJob), args...; kwargs...)
-    # without the barrier, inference of this call makes callers depend on the methods of
-    # `compiler_world`, which other back-ends add to
-    world = Base.inferencebarrier(compiler_world)(job)::Union{Nothing,FrozenWorld}
+    world = Dynamic.compiler_world(job)
     if world === nothing
         Base.invoke_in_world(tls_world_age(), f, job, args...; kwargs...)
     else
@@ -587,8 +586,8 @@ optimization_options(@nospecialize(target::AbstractCompilerTarget)) = (;)
 # The value of optimization option `key` for `job`, or `default` if neither the job nor its
 # target sets it.
 function optimization_option(@nospecialize(job::CompilerJob), key::Symbol, default)
-    options = optimization_options(job)::NamedTuple
-    defaults = optimization_options(job.config.target)::NamedTuple
+    options = Dynamic.optimization_options(job)::NamedTuple
+    defaults = Dynamic.optimization_options(job.config.target)::NamedTuple
     return get(options, key, get(defaults, key, default))
 end
 
@@ -708,22 +707,22 @@ runtime_cstring_type(@nospecialize(job::CompilerJob)) = Ptr{Cchar}
 @static if HAS_INTEGRATED_CACHE
 function get_interpreter(@nospecialize(job::CompilerJob))
     GPUInterpreter(job.world;
-                   method_table_view=maybe_cached(method_table_view(job)),
-                   owner=cache_owner(job),
-                   inf_params=inference_params(job),
-                   opt_params=optimization_params(job),
+                   method_table_view=maybe_cached(Dynamic.method_table_view(job)),
+                   owner=Dynamic.cache_owner(job),
+                   inf_params=Dynamic.inference_params(job),
+                   opt_params=Dynamic.optimization_params(job),
                    always_inline=job.config.always_inline,
-                   julia_ir_passes=julia_ir_passes(job))
+                   julia_ir_passes=Dynamic.julia_ir_passes(job))
 end
 else
 function get_interpreter(@nospecialize(job::CompilerJob))
     GPUInterpreter(job.world;
-                   method_table_view=maybe_cached(method_table_view(job)),
+                   method_table_view=maybe_cached(Dynamic.method_table_view(job)),
                    code_cache=get_code_cache(job),
-                   inf_params=inference_params(job),
-                   opt_params=optimization_params(job),
+                   inf_params=Dynamic.inference_params(job),
+                   opt_params=Dynamic.optimization_params(job),
                    always_inline=job.config.always_inline,
-                   julia_ir_passes=julia_ir_passes(job))
+                   julia_ir_passes=Dynamic.julia_ir_passes(job))
 end
 end
 
@@ -731,7 +730,7 @@ end
 # if not, calls to throw will be replaced with calls to the GPU runtime, which report the
 # exception without looking at the thrown value, so that value is not computed at all
 # (see `drop_throw_arguments!`)
-can_throw(@nospecialize(job::CompilerJob)) = uses_julia_runtime(job)
+can_throw(@nospecialize(job::CompilerJob)) = Dynamic.uses_julia_runtime(job)
 
 """
     uses_exception_sites(job::CompilerJob)
@@ -750,7 +749,7 @@ uses_exception_sites(@nospecialize(job::CompilerJob)) = false
 
 # does this target support loading from Julia safepoints?
 # if not, safepoints at function entry will not be emitted
-can_safepoint(@nospecialize(job::CompilerJob)) = uses_julia_runtime(job)
+can_safepoint(@nospecialize(job::CompilerJob)) = Dynamic.uses_julia_runtime(job)
 
 # the type of the kernel state object, or Nothing if this back-end doesn't need one.
 #
@@ -968,7 +967,7 @@ end # HAS_INTEGRATED_CACHE
 
 # deprecate method_table on next-breaking release
 method_table(@nospecialize(config::CompilerConfig)) = GLOBAL_METHOD_TABLE
-method_table(@nospecialize(job::CompilerJob)) = method_table(job.config)
+method_table(@nospecialize(job::CompilerJob)) = Dynamic.method_table(job.config)
 
 """
     method_tables(config::CompilerConfig)::Tuple{Vararg{Core.MethodTable}}
@@ -1010,8 +1009,8 @@ A back-end that only defines the method for jobs keeps compiling what it did:
 looked up through it is the one Julia would call. (What a job compiles deferred is looked up
 through the view of that job, which does.)
 """
-method_tables(@nospecialize(config::CompilerConfig)) = (method_table(config),)
-method_tables(@nospecialize(job::CompilerJob)) = (method_table(job),)
+method_tables(@nospecialize(config::CompilerConfig)) = (Dynamic.method_table(config),)
+method_tables(@nospecialize(job::CompilerJob)) = (Dynamic.method_table(job),)
 @public method_tables
 
 """
@@ -1038,9 +1037,9 @@ also gives inference a different interpreter type, so the back-end doesn't share
 inference code that GPUCompiler precompiles.
 """
 method_table_view(@nospecialize(config::CompilerConfig), world::UInt) =
-    stack_method_tables(world, method_tables(config)..., SHARED_METHOD_TABLE)
+    stack_method_tables(world, Dynamic.method_tables(config)..., SHARED_METHOD_TABLE)
 method_table_view(@nospecialize(job::CompilerJob)) =
-    stack_method_tables(job.world, method_tables(job)..., SHARED_METHOD_TABLE)
+    stack_method_tables(job.world, Dynamic.method_tables(job)..., SHARED_METHOD_TABLE)
 @public method_table_view
 
 # the inference parameters to use when constructing the GPUInterpreter
@@ -1079,7 +1078,7 @@ optimization_params(@nospecialize(job::CompilerJob)) =
 #         (@invoke(GPUCompiler.julia_ir_passes(job::CompilerJob))..., my_pass!)
 function julia_ir_passes(@nospecialize(job::CompilerJob))
     passes = ()
-    if !can_throw(job)
+    if !Dynamic.can_throw(job)
         passes = (passes..., drop_throw_arguments!)
     end
     return passes
@@ -1181,4 +1180,87 @@ finish_ir!(@nospecialize(job::CompilerJob), mod::LLVM.Module, entry::LLVM.Functi
 # can also implement the three-argument form, to record the calls that reach an error (see
 # `record_callers!`)
 validate_ir(@nospecialize(job::CompilerJob), mod::LLVM.Module) = IRError[]
-validate_ir(@nospecialize(job::CompilerJob), mod::LLVM.Module, callers) = validate_ir(job, mod)
+validate_ir(@nospecialize(job::CompilerJob), mod::LLVM.Module, callers) = Dynamic.validate_ir(job, mod)
+
+
+## calling the interface
+
+# back-ends extend `GPUCompiler.f`, but we call `Dynamic.f`, which hides the call from inference.
+# otherwise, adding a method, i.e., loading a back-end, could invalidate the precompiled code of
+# every caller, all the way up to `compile`. that includes the code of back-ends that are loaded
+# later, even if they freeze the world their compiler runs in.
+#
+# this applies to every function that back-ends are meant to extend, regardless of whether
+# calling it directly would cause invalidations today, as that depends on which methods there
+# are. only code that looks up a compiled kernel calls them directly, as this would allocate.
+module Dynamic
+    using ..GPUCompiler: GPUCompiler, FrozenWorld, CompilerCaching, AbstractCompilerTarget,
+                         AbstractCompilerParams, CC, LLVM
+    using Core: CodeInstance, CodeInfo
+
+    for (f, T) in [
+            # targets
+            :source_code              => String,
+            :llvm_triple              => String,
+            :llvm_machine             => Union{Nothing,LLVM.TargetMachine},
+            :llvm_library             => LLVM.Library,
+            :llvm_datalayout          => Union{Nothing,String},
+            :llvm_targetinfo          => Union{Nothing,LLVM.AbstractTargetTransformInfo},
+            :llvm_syncscope           => String,
+            :have_fma                 => Bool,
+            :dwarf_version            => Int32,
+            :nest_target              => AbstractCompilerTarget,
+            # properties of the back-end
+            :nest_params              => AbstractCompilerParams,
+            :compiler_world           => Union{Nothing,FrozenWorld},
+            :runtime_module           => Module,
+            :runtime_cstring_type     => Type,
+            :device_libraries         => Any,
+            :uses_julia_runtime       => Bool,
+            :isintrinsic              => Bool,
+            :is_opaque_constant       => Bool,
+            :valid_function_pointer   => Bool,
+            :can_throw                => Bool,
+            :can_safepoint            => Bool,
+            :can_vectorize            => Bool,
+            :optimization_options     => NamedTuple,
+            :uses_exception_sites     => Bool,
+            :kernel_state_type        => Type,
+            :pass_by_value            => Bool,
+            :pass_by_ref              => Bool,
+            :param_spill_address_space => Union{Nothing,Int},
+            :julia_reference_addrspace => Int,
+            :metal_global_constant_addrspace => Int,
+            :llvm_debug_info          => LLVM.DebugEmissionKind.T,
+            :relocation_lowering      => Symbol,
+            :relocation_namespace     => String,
+            :relocation_table_pointer => LLVM.Value,
+            # inference
+            :method_table             => Any,
+            :method_tables            => Tuple{Vararg{Core.MethodTable}},
+            :method_table_view        => CC.MethodTableView,
+            :inference_params         => CC.InferenceParams,
+            :optimization_params      => CC.OptimizationParams,
+            :julia_ir_passes          => Tuple,
+            :get_interpreter          => CC.AbstractInterpreter,
+            :cache_owner              => Any,
+            # processing code
+            :prepare_job!             => Any,
+            :finish_module!           => LLVM.Function,
+            :link_libraries!          => Any,
+            :prepare_device_ir!       => Any,
+            :finish_linked_module!    => Any,
+            :legalize_device_ir!      => Any,
+            :optimize_module!         => Any,
+            :finish_ir!               => LLVM.Function,
+            :validate_ir              => Any,
+            # internal, but these depend on methods that packages define for their interpreter
+            :drive_inference!         => Any,
+            :method_table_view_world  => UInt,
+            :typeinf_type             => Any,
+            :job_code_instance        => Union{Nothing,CodeInstance}]
+        @eval @inline $f(args...) = Base.inferencebarrier(GPUCompiler.$f)(args...)::$T
+    end
+    @inline get_codeinfos(args...) =
+        Base.inferencebarrier(CompilerCaching.get_codeinfos)(args...)::Vector{Pair{CodeInstance,CodeInfo}}
+end

@@ -277,7 +277,7 @@ struct LowerJuliaAddrspaces
     job::CompilerJob
 end
 function (self::LowerJuliaAddrspaces)(mod::LLVM.Module)
-    as = julia_reference_addrspace(self.job)
+    as = Dynamic.julia_reference_addrspace(self.job)
     remap_julia_addrspaces!(mod, as)
     infer_address_spaces!(mod, as)
     return true

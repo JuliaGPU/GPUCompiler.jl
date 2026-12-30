@@ -371,13 +371,13 @@ namespaced_name(namespace::String, base::AbstractString) = namespace * "_" * bas
 function collect_julia_value_relocations!(@nospecialize(job::CompilerJob), mod::LLVM.Module,
                                          gv_to_value::Dict{String, Ptr{Cvoid}})
     relocs = Relocations()
-    namespace = relocation_namespace(job)
+    namespace = Dynamic.relocation_namespace(job)
     sites = Dict{String,Any}()
     mod_gvs = mod.globals
 
     # Device jobs cannot refer to host boxes, so embed copies of boxed isbits constants.
     # Runtime jobs must keep the GC-managed boxes because returned values may re-enter Julia.
-    materialize_boxes = !uses_julia_runtime(job)
+    materialize_boxes = !Dynamic.uses_julia_runtime(job)
     # in module order, which unlike that of `gv_to_value` is the same in every session, so
     # that the names `site_name!` settles on are too
     for gv in collect(mod_gvs)
@@ -732,7 +732,7 @@ end
 function collect_cglobal_relocations!(@nospecialize(job::CompilerJob), mod::LLVM.Module,
                                      relocs::Relocations)
     changed = false
-    namespace = relocation_namespace(job)
+    namespace = Dynamic.relocation_namespace(job)
 
     for f in [collect(mod.functions); collect(mod.globals)]
         is_cglobal_candidate(f, relocs) || continue
@@ -840,7 +840,7 @@ end
 # rather than overriding this.
 function lower_relocations!(@nospecialize(job::CompilerJob), mod::LLVM.Module,
                             relocs::Relocations)
-    strategy = relocation_lowering(job)
+    strategy = Dynamic.relocation_lowering(job)
     if strategy === :bake
         bake_relocations!(mod, relocs)
     elseif strategy === :patch
@@ -1127,7 +1127,7 @@ function emit_table_relocations!(@nospecialize(job::CompilerJob), mod::LLVM.Modu
             entry = first(f.entry.instructions)
             @dispose builder=IRBuilder() begin
                 position!(builder, LLVM.before(entry))
-                relocation_table_pointer(job, builder, f), entry
+                Dynamic.relocation_table_pointer(job, builder, f), entry
             end
         end
     end
@@ -1176,7 +1176,7 @@ function emit_table_relocations!(@nospecialize(job::CompilerJob), mod::LLVM.Modu
     # Table addresses may be in a different address space from the original slots.
     # Let LLVM propagate that space through the existing PHIs, selects and casts.
     @dispose pb=PassBuilder() begin
-        tti = llvm_targetinfo(job.config.target)
+        tti = Dynamic.llvm_targetinfo(job.config.target)
         tti === nothing || LLVM.target_transform_info!(pb, tti)
         add!(pb, FunctionPassManager()) do fpm
             add!(fpm, InferAddressSpacesPass())

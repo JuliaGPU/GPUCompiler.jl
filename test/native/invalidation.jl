@@ -186,6 +186,130 @@ end
     @test success(pipeline(cmd; stdout, stderr))
 end
 
+@testset "defining a back-end does not invalidate the compiler" begin
+    # The compiler should call every function that back-ends can extend through the `Dynamic`
+    # module, so extend all of those here. The back-end also has its own interpreter.
+    script = raw"""
+        using GPUCompiler, LLVM
+        const CC = GPUCompiler.CC
+
+        functions = [
+            "compile_unhooked" =>
+                ((output, jobs) -> GPUCompiler.compile_unhooked(output, jobs[1]),
+                 (Symbol, Vector{CompilerJob})),
+            "emit_llvm" =>
+                (jobs -> GPUCompiler.emit_llvm(jobs[1]), (Vector{CompilerJob},)),
+            "irgen" =>
+                (jobs -> GPUCompiler.irgen(jobs[1]), (Vector{CompilerJob},)),
+            "precompile" =>
+                (jobs -> precompile(jobs[1]), (Vector{CompilerJob},)),
+        ]
+        function isvalid_code((f, types))
+            mi = only(Base.specializations(only(methods(f, types))))
+            isdefined(mi, :cache) || return false
+            code = mi.cache
+            while code.max_world != typemax(UInt)
+                isdefined(code, :next) || return false
+                code = code.next
+            end
+            return true
+        end
+        for (name, f) in functions
+            precompile(f...) && isvalid_code(f) || error("$name does not compile")
+        end
+
+        struct Target <: AbstractCompilerTarget end
+        struct Params <: AbstractCompilerParams end
+        struct Interpreter <: CC.AbstractInterpreter end
+        struct View <: CC.MethodTableView end
+        const Config = CompilerConfig{Target,Params}
+        const Job = CompilerJob{Target,Params}
+
+        module Extensions
+            using GPUCompiler, LLVM
+            using ..Main: Target, Params, Interpreter, View, Config, Job, CC
+            const G = GPUCompiler
+
+            G.source_code(::Target) = "text"
+            G.llvm_triple(::Target) = "test"
+            G.llvm_machine(::Target) = nothing
+            G.llvm_library(::Target) = LLVM.julia_library
+            G.llvm_datalayout(::Target) = nothing
+            G.llvm_targetinfo(::Target) = nothing
+            G.llvm_syncscope(::Target, name::String) = name
+            G.have_fma(::Target, ::Type) = true
+            G.dwarf_version(::Target) = Int32(4)
+            G.nest_target(target::Target, ::AbstractCompilerTarget) = target
+
+            G.nest_params(params::Params, ::AbstractCompilerParams) = params
+            G.compiler_world(::Job) = nothing
+            G.runtime_module(::Job) = Main
+            G.runtime_cstring_type(::Job) = Ptr{Cchar}
+            G.device_libraries(::Job) = ()
+            G.uses_julia_runtime(::Job) = true
+            G.isintrinsic(::Job, ::String) = true
+            G.is_opaque_constant(::Job, value) = true
+            G.valid_function_pointer(::Job, ::Ptr{Cvoid}) = true
+            G.can_throw(::Job) = true
+            G.can_safepoint(::Job) = true
+            G.can_vectorize(::Job) = true
+            G.optimization_options(::Job) = (;)
+            G.uses_exception_sites(::Job) = true
+            G.kernel_state_type(::Job) = Int
+            G.pass_by_value(::Job) = true
+            G.pass_by_ref(::Job) = true
+            G.param_spill_address_space(::Job) = 0
+            G.julia_reference_addrspace(::Job) = 0
+            G.metal_global_constant_addrspace(::CompilerJob{MetalCompilerTarget,Params},
+                                              ::LLVM.GlobalVariable) = 0
+            G.llvm_debug_info(::Job) = LLVM.DebugEmissionKind.NoDebug
+            G.relocation_lowering(::Job) = :table
+            G.relocation_namespace(::Job) = "test"
+            G.relocation_table_pointer(::Job, ::LLVM.IRBuilder, ::LLVM.Function) = nothing
+
+            G.method_table(::Union{Config,Job}) = G.GLOBAL_METHOD_TABLE
+            G.method_tables(::Union{Config,Job}) = (G.GLOBAL_METHOD_TABLE,)
+            G.method_table_view(::Job) = View()
+            G.inference_params(::Job) = CC.InferenceParams()
+            G.optimization_params(::Job) = CC.OptimizationParams()
+            G.julia_ir_passes(::Job) = ()
+            G.get_interpreter(::Job) = Interpreter()
+            G.cache_owner(::Job) = :test
+
+            G.prepare_job!(::Job) = nothing
+            G.finish_module!(::Job, ::LLVM.Module, entry::LLVM.Function) = entry
+            G.link_libraries!(::Job, ::LLVM.Module) = nothing
+            G.prepare_device_ir!(::Job, ::LLVM.Module) = nothing
+            G.finish_linked_module!(::Job, ::LLVM.Module) = nothing
+            G.legalize_device_ir!(::Job, ::LLVM.Module) = nothing
+            G.optimize_module!(::Job, ::LLVM.Module) = nothing
+            G.finish_ir!(::Job, ::LLVM.Module, entry::LLVM.Function) = entry
+            G.validate_ir(::Job, ::LLVM.Module) = G.IRError[]
+
+            G.drive_inference!(::Interpreter, ::Core.MethodInstance) = nothing
+            G.method_table_view_world(::View) = UInt(0)
+            CC.InferenceParams(::Interpreter) = CC.InferenceParams()
+            CC.OptimizationParams(::Interpreter) = CC.OptimizationParams()
+        end
+        for name in setdiff(names(GPUCompiler.Dynamic; all=true),
+                            [:Dynamic, :eval, :include,
+                             # these are not extended themselves
+                             :typeinf_type, :job_code_instance, :get_codeinfos])
+            startswith(string(name), "#") && continue
+            isdefined(GPUCompiler, name) && getfield(GPUCompiler, name) isa Function || continue
+            any(m -> m.module === Extensions, methods(getfield(GPUCompiler, name))) ||
+                error("this test does not extend $name")
+        end
+
+        invalidated = [name for (name, f) in functions if !isvalid_code(f)]
+        isempty(invalidated) || println(stderr, "invalidated: ", join(invalidated, ", "))
+        exit(isempty(invalidated) ? 0 : 1)
+        """
+    cmd = `$(Base.julia_cmd()) --code-coverage=none --startup-file=no
+           --project=$(Base.active_project()) -e $script`
+    @test success(pipeline(cmd; stdout, stderr))
+end
+
 @testset "compiled library functions are inferred" begin
     types = (CompilerJob, GPUCompiler.DeviceLibraryMethod)
     @test only(Base.return_types(GPUCompiler.compile_library_function, types)) ===

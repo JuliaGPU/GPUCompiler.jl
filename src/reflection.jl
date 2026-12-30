@@ -210,7 +210,7 @@ function code_typed(@nospecialize(job::CompilerJob); interactive::Bool=false, kw
 end
 
 code_typed_unprinted(@nospecialize(job::CompilerJob); kwargs...) =
-    code_typed_by_mi(job.source; interp=get_interpreter(job), kwargs...)
+    code_typed_by_mi(job.source; interp=Dynamic.get_interpreter(job), kwargs...)
 
 function code_warntype(io::IO, @nospecialize(job::CompilerJob); interactive::Bool=false,
                        kwargs...)
@@ -320,7 +320,7 @@ See also: [`@device_code_native`](@ref), `InteractiveUtils.code_llvm`
 function code_native(io::IO, @nospecialize(job::CompilerJob);
                      raw::Bool=false, dump_module::Bool=false)
     asm = invoke_compiler(code_native_string, job; raw, dump_module)::String
-    highlight(io, asm, source_code(job.config.target))
+    highlight(io, asm, Dynamic.source_code(job.config.target))
 end
 
 function code_native_string(@nospecialize(job::CompilerJob); raw::Bool, dump_module::Bool)

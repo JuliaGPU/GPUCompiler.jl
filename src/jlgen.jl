@@ -106,7 +106,7 @@ function generic_methodinstance(@nospecialize(ft::Type), @nospecialize(tt::Type)
     sig = signature_type_by_tt(ft, tt)
     match = first(CC.findsup(sig, view))
     match === nothing &&
-        throw(MethodError(ft, tt, @something(world, method_table_view_world(view))))
+        throw(MethodError(ft, tt, @something(world, Dynamic.method_table_view_world(view))))
     return CC.specialize_method(match)::MethodInstance
 end
 
@@ -797,7 +797,7 @@ function Base.precompile(@nospecialize(job::CompilerJob))
         error("Cannot compile $(latest_string(job.source)) for world $(job.world); method is only valid from world $(job.source.def.primary_world) onwards")
     end
     invoke_compiler(job) do job
-        drive_inference!(get_interpreter(job), job.source)
+        Dynamic.drive_inference!(Dynamic.get_interpreter(job), job.source)
     end
     return true
 end
@@ -1021,19 +1021,19 @@ function compile_method_instance(@nospecialize(job::CompilerJob))
     end
 
     # drive inference
-    interp = get_interpreter(job)
-    root_ci = drive_inference!(interp, job.source)
+    interp = Dynamic.get_interpreter(job)
+    root_ci = Dynamic.drive_inference!(interp, job.source)
 
     # the cache handle for callback lookups: an owner token on 1.11+, a CodeCache on 1.10
     cache_handle = @static if HAS_INTEGRATED_CACHE
-        cache_owner(job)
+        Dynamic.cache_owner(job)
     else
         CC.code_cache(interp).cache
     end
 
     # gather (CI, CodeInfo) pairs for jl_emit_native (1.12+).
     codeinfo_pairs = if VERSION >= v"1.12.0-DEV.1823" && root_ci !== nothing
-        CompilerCaching.get_codeinfos(interp, root_ci)
+        Dynamic.get_codeinfos(interp, root_ci)
     else
         nothing
     end
@@ -1070,14 +1070,14 @@ function compile_method_instance(@nospecialize(job::CompilerJob))
     end
 
     # set-up the compiler interface
-    debug_info_kind = llvm_debug_info(job)
+    debug_info_kind = Dynamic.llvm_debug_info(job)
     cgparams = (;
         track_allocations  = false,
         code_coverage      = false,
         prefer_specsig     = true,
         gnu_pubnames       = false,
         debug_info_kind    = Cint(debug_info_kind),
-        safepoint_on_entry = can_safepoint(job),
+        safepoint_on_entry = Dynamic.can_safepoint(job),
         gcstack_arg        = false)
     if VERSION >= v"1.11"
         # defaults to the session's `-g` level, which can mismatch the job's emission kind.
@@ -1095,7 +1095,7 @@ function compile_method_instance(@nospecialize(job::CompilerJob))
     # Looking up the data layout can take a Julia lock and resume on a different
     # thread. Do this before wrapping the module, so we never yield while holding
     # the thread-owned mutex of an ORC context.
-    triple = llvm_triple(job.config.target)
+    triple = Dynamic.llvm_triple(job.config.target)
     dl = julia_datalayout(job.config.target)
     mod = LLVM.Module("start")
     mod.triple = triple
@@ -1164,7 +1164,7 @@ function compile_method_instance(@nospecialize(job::CompilerJob))
     # declare the debug info we emit only now: Julia gives modules it creates its own DWARF
     # version, and links some into ours, e.g. "globals" with the globals that look up C
     # functions (1.11 to 1.13). LLVM warns when that conflicts with what our module declares.
-    set_module_flag!(llvm_mod, "Dwarf Version", dwarf_version(job.config.target))
+    set_module_flag!(llvm_mod, "Dwarf Version", Dynamic.dwarf_version(job.config.target))
     set_module_flag!(llvm_mod, "Debug Info Version", DEBUG_METADATA_VERSION())
 
     # Since Julia 1.13, the caller is responsible for initializing global variables that
@@ -1297,7 +1297,7 @@ function compile_method_instance(@nospecialize(job::CompilerJob))
         # retain an owner-less CI only when this job has no owned entry for that method.
         # Treating every non-nothing owner as ours breaks when multiple GPU back-ends are
         # loaded in the same process and eventually creates duplicate compiled entries.
-        owner = cache_owner(job)
+        owner = Dynamic.cache_owner(job)
         owned_mis = Set{MethodInstance}()
         for ci′ in code_instances
             if ci′.owner === owner

@@ -61,7 +61,7 @@ function optimize!(@nospecialize(job::CompilerJob), mod::LLVM.Module,
         buildLoweringPipeline(mpm, job, opt_level; simplify_imports)
     end
     with_llvm_machine(job.config.target) do tm
-        optimize_module!(job, mod)
+        Dynamic.optimize_module!(job, mod)
         run!(DeadArgumentEliminationPass(), mod, tm)
     end
     return
@@ -74,7 +74,7 @@ optimize_julia_ir!(@nospecialize(job::CompilerJob), mod::LLVM.Module, relocs::Re
 
 function run_pipeline!(build, @nospecialize(job::CompilerJob), mod::LLVM.Module,
                        relocs::Relocations)
-    tti = llvm_targetinfo(job.config.target)
+    tti = Dynamic.llvm_targetinfo(job.config.target)
     with_llvm_machine(job.config.target) do tm
         @dispose pb=PassBuilder() begin
             tti === nothing || LLVM.target_transform_info!(pb, tti)
@@ -121,7 +121,7 @@ function buildOptimizerPipeline(mpm, @nospecialize(job::CompilerJob), opt_level)
             add!(fpm, Float2IntPass())
             add!(fpm, LowerConstantIntrinsicsPass())
         end
-        if (can_vectorize(job)) && opt_level >= 2
+        if (Dynamic.can_vectorize(job)) && opt_level >= 2
             buildVectorPipeline(fpm, job, opt_level)
         end
         if isdebug(:optim)
@@ -376,7 +376,7 @@ function buildScalarOptimizerPipeline(fpm, @nospecialize(job::CompilerJob), opt_
     if opt_level >= 2
         add!(fpm, JuliaIR.AllocOptPass())
         add!(fpm, SROAPass())
-        if can_vectorize(job)
+        if Dynamic.can_vectorize(job)
             add!(fpm, VectorCombinePass())
         end
         add!(fpm, MergedLoadStoreMotionPass())
@@ -467,7 +467,7 @@ function buildIntrinsicLoweringPipeline(mpm, @nospecialize(job::CompilerJob), op
     add!(mpm, JuliaIR.RemoveNIPass())
 
     # lower GC intrinsics
-    if !uses_julia_runtime(job)
+    if !Dynamic.uses_julia_runtime(job)
         add!(mpm, FunctionPassManager()) do fpm
             # Use the registered pass because it owns `relocs`.
             add!(fpm, "GPULowerGCFrame")
@@ -491,7 +491,7 @@ function buildIntrinsicLoweringPipeline(mpm, @nospecialize(job::CompilerJob), op
         add!(mpm, CleanupKernelStatePass(job))
     end
 
-    if !uses_julia_runtime(job)
+    if !Dynamic.uses_julia_runtime(job)
         # remove dead uses of ptls
         add!(mpm, FunctionPassManager()) do fpm
             add!(fpm, ADCEPass())
@@ -501,19 +501,19 @@ function buildIntrinsicLoweringPipeline(mpm, @nospecialize(job::CompilerJob), op
 
     add!(mpm, FunctionPassManager()) do fpm
         # lower exception handling
-        if uses_julia_runtime(job) && VERSION < v"1.13.0-DEV.36"
+        if Dynamic.uses_julia_runtime(job) && VERSION < v"1.13.0-DEV.36"
             add!(fpm, JuliaIR.LowerExcHandlersPass())
         end
         add!(fpm, JuliaIR.GCInvariantVerifierPass())
         add!(fpm, JuliaIR.LateLowerGCPass())
-        if !uses_julia_runtime(job) &&
+        if !Dynamic.uses_julia_runtime(job) &&
            job.config.target isa Union{PTXCompilerTarget,GCNCompilerTarget,
                                        MetalCompilerTarget,SPIRVCompilerTarget}
             add!(fpm, DemoteTagLoadsPass())
         end
         # FinalLowerGCPass moved from a module pass to a function pass in
         # JuliaLang/julia#51081 (1.11.0-DEV.208).
-        if uses_julia_runtime(job) && VERSION >= v"1.11.0-DEV.208"
+        if Dynamic.uses_julia_runtime(job) && VERSION >= v"1.11.0-DEV.208"
             add!(fpm, JuliaIR.FinalLowerGCPass(; kind=:function))
         end
         # codegen emits atomic modifications (e.g. `@atomic x.f += 1`) as calls to the
@@ -523,7 +523,7 @@ function buildIntrinsicLoweringPipeline(mpm, @nospecialize(job::CompilerJob), op
             add!(fpm, JuliaIR.ExpandAtomicModifyPass())
         end
     end
-    if uses_julia_runtime(job) && VERSION < v"1.11.0-DEV.208"
+    if Dynamic.uses_julia_runtime(job) && VERSION < v"1.11.0-DEV.208"
         add!(mpm, JuliaIR.FinalLowerGCPass(; kind=:module))
     end
 
@@ -537,7 +537,7 @@ function buildIntrinsicLoweringPipeline(mpm, @nospecialize(job::CompilerJob), op
     end
 
     # lower PTLS intrinsics
-    if uses_julia_runtime(job)
+    if Dynamic.uses_julia_runtime(job)
         add!(mpm, JuliaIR.LowerPTLSPass())
     end
 
@@ -556,7 +556,7 @@ function buildIntrinsicLoweringPipeline(mpm, @nospecialize(job::CompilerJob), op
     end
 
     # remove Julia address spaces
-    if julia_reference_addrspace(job) == 0
+    if Dynamic.julia_reference_addrspace(job) == 0
         add!(mpm, JuliaIR.RemoveJuliaAddrspacesPass())
     else
         add!(mpm, GPULowerJuliaAddrspacesPass(job))
@@ -616,7 +616,7 @@ function (self::CPUFeatures)(mod::LLVM.Module)
         # determine whether this back-end supports FMA on this type
         has_fma = if haskey(argtyps, typnam)
             typ = argtyps[typnam]
-            have_fma(self.job.config.target, typ)
+            Dynamic.have_fma(self.job.config.target, typ)
         else
             # warn?
             false
@@ -651,7 +651,7 @@ GPULowerCPUFeaturesPass(job) = ModulePass("GPULowerCPUFeatures", CPUFeatures(job
 # `GPUInternalizeRuntimePass` runs after GC lowering.
 function late_runtime_functions(@nospecialize(job::CompilerJob), mod::LLVM.Module)
     rts = DeviceLibraryMethod[]
-    if job.config.optimize && !uses_julia_runtime(job) &&
+    if job.config.optimize && !Dynamic.uses_julia_runtime(job) &&
        haskey(mod.functions, "julia.gc_alloc_obj")
         push!(rts, Runtime.get(:gc_pool_alloc))
     end
@@ -693,7 +693,7 @@ function (self::LinkLibraries)(mod::LLVM.Module)
 
     # The optimizer and imported code can introduce calls that only the back-end's
     # legacy linker knows how to resolve.
-    link_libraries!(self.job, mod)
+    Dynamic.link_libraries!(self.job, mod)
     return true
 end
 GPULinkLibrariesPass(job) = ModulePass("GPULinkLibraries", LinkLibraries(job))

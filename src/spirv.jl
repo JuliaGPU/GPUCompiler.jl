@@ -493,7 +493,7 @@ function finish_ir!(job::CompilerJob{SPIRVCompilerTarget}, mod::LLVM.Module,
 
     # convert the kernel state argument to a byval reference
     if job.config.kernel
-        state = kernel_state_type(job)
+        state = Dynamic.kernel_state_type(job)
         if state !== Nothing
             new_entry = kernel_state_to_reference!(job, mod, entry)
 

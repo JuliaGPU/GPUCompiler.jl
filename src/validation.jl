@@ -2,7 +2,7 @@
 
 export InvalidIRError
 
-function typeinf_type(mi::MethodInstance; interp::CC.AbstractInterpreter)
+function typeinf_type(interp::CC.AbstractInterpreter, mi::MethodInstance)
     @static if hasmethod(Core.Compiler.typeinf_type, Tuple{CC.AbstractInterpreter, MethodInstance})
         rt = Core.Compiler.typeinf_type(interp, mi)
     else
@@ -25,7 +25,7 @@ function check_method(@nospecialize(job::CompilerJob))
 
     # kernels can't return values
     if job.config.kernel
-        rt = typeinf_type(job.source; interp=get_interpreter(job))
+        rt = Dynamic.typeinf_type(Dynamic.get_interpreter(job), job.source)
 
         if rt != Nothing && rt != Union{}
             throw(KernelError(job, "kernel returns a value of type `$(latest_string(rt))`",
@@ -339,7 +339,7 @@ function check_ir!(job, errors::Vector{IRError}, mod::LLVM.Module, relocs::Reloc
     check_constants!(job, errors, mod, relocs, callers)
 
     # custom validation
-    append!(errors, validate_ir(job, mod, callers)::Vector{IRError})
+    append!(errors, Dynamic.validate_ir(job, mod, callers)::Vector{IRError})
 
     return errors
 end
@@ -386,7 +386,7 @@ is_device_constant(@nospecialize(value)) = isbits(value) || value isa Symbol || 
 function check_constants!(@nospecialize(job::CompilerJob), errors::Vector{IRError},
                           mod::LLVM.Module, relocs::Relocations,
                           callers::IRCallers=IRCallers())
-    uses_julia_runtime(job) && return errors
+    Dynamic.uses_julia_runtime(job) && return errors
     for rec in relocs.records
         rec.kind === SlotSite && rec.target isa JuliaValueRef || continue
         value = rec.target.value
@@ -395,7 +395,7 @@ function check_constants!(@nospecialize(job::CompilerJob), errors::Vector{IRErro
         value isa Core.Binding && continue
         gv = get(mod.globals, rec.name, nothing)
         gv === nothing && continue
-        inst = is_opaque_constant(job, value) ? constant_read(job, gv) : constant_use(job, gv)
+        inst = Dynamic.is_opaque_constant(job, value) ? constant_read(job, gv) : constant_use(job, gv)
         inst === nothing && continue
         error = (UNSUPPORTED_CONSTANT, backtrace(inst), typeof(value))
         push!(errors, error)
@@ -434,7 +434,7 @@ function constant_use(@nospecialize(job::CompilerJob), slot::GlobalVariable)
         if user isa LLVM.CallInst
             callee = user.called_operand
             callee isa LLVM.Function && isdeclaration(callee) &&
-                !LLVM.isintrinsic(callee) && !isintrinsic(job, callee.name) &&
+                !LLVM.isintrinsic(callee) && !Dynamic.isintrinsic(job, callee.name) &&
                 continue
         end
         return user
@@ -484,7 +484,7 @@ function constant_read(@nospecialize(job::CompilerJob), slot::GlobalVariable)
                 callee isa LLVM.Function || return user
                 if isdeclaration(callee)
                     # calls to unknown functions are reported themselves
-                    (LLVM.isintrinsic(callee) || isintrinsic(job, callee.name)) && return user
+                    (LLVM.isintrinsic(callee) || Dynamic.isintrinsic(job, callee.name)) && return user
                 else
                     params = LLVM.parameters(callee)
                     for (i, arg) in enumerate(LLVM.arguments(user))
@@ -716,7 +716,7 @@ function check_ir!(job, errors::Vector{IRError}, inst::LLVM.CallInst, relocs::Re
             end
 
         # detect calls to undefined functions
-        elseif isdeclaration(dest) && !LLVM.isintrinsic(dest) && !isintrinsic(job, fn) &&
+        elseif isdeclaration(dest) && !LLVM.isintrinsic(dest) && !Dynamic.isintrinsic(job, fn) &&
                !(fn in externals)
             # figure out if the function lives in the Julia runtime library
             if libjulia[] == C_NULL
@@ -746,7 +746,7 @@ function check_ir!(job, errors::Vector{IRError}, inst::LLVM.CallInst, relocs::Re
             ptr_val = convert(Int, ptr_arg)
             ptr = Ptr{Cvoid}(ptr_val)
 
-            if !valid_function_pointer(job, ptr)
+            if !Dynamic.valid_function_pointer(job, ptr)
                 # look it up in the Julia JIT cache
                 frames = ccall(:jl_lookup_code_address, Any, (Ptr{Cvoid}, Cint,), ptr, 0)
                 # XXX: what if multiple frames are returned? rare, but happens
