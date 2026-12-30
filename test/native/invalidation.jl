@@ -68,7 +68,7 @@ end
     # known, so compile functions that use containers of values. The same goes for other
     # functions that packages extend, like `startswith` (Tables.jl), `!=` and `>`
     # (ReverseDiff.jl), `convert` to tuples (which errors are), `merge` (DataStructures.jl),
-    # or `sizeof` of types (FortranFiles.jl).
+    # `sizeof` of types (FortranFiles.jl), or `NamedTuple` (Tables.jl).
     script = raw"""
         using GPUCompiler, LLVM
 
@@ -130,6 +130,12 @@ end
                 (call -> GPUCompiler.backtrace(call), (LLVM.CallInst,)),
             "check_world" =>
                 (jobs -> GPUCompiler.check_world(jobs[1]), (Vector{CompilerJob},)),
+            "normalize_julia_symbol_names!" =>
+                (mod -> GPUCompiler.normalize_julia_symbol_names!(mod), (LLVM.Module,)),
+            "widen_bfloat16_operation!" =>
+                ((builder, insts) ->
+                    GPUCompiler.widen_bfloat16_operation!(builder, insts[1]),
+                 (LLVM.IRBuilder, Vector{LLVM.Instruction})),
         ]
         # tested separately, as Julia's compiler, which this calls, depends on the other
         # functions that are extended below
@@ -159,6 +165,7 @@ end
         Base.:(>)(::Foo, ::Integer) = false
         Base.convert(::Type{T}, ::Foo) where {T<:Tuple} = error()
         Base.sizeof(::Type{Foo}) = 8
+        Base.NamedTuple(::Foo) = (;)
         struct Index <: Integer end
         (::Type{T})(::Index) where {T<:Union{Signed,Unsigned}} = T(1)
         struct FakeDict{K,V} <: AbstractDict{K,V} end
