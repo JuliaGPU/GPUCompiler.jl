@@ -319,8 +319,8 @@ function Base.show(io::IO, @nospecialize(cfg::CompilerConfig{T})) where {T}
 end
 
 function Base.hash(cfg::CompilerConfig, h::UInt)
-    h = hash(cfg.target, h)
-    h = hash(cfg.params, h)
+    h = Dynamic.hash(cfg.target, h)
+    h = Dynamic.hash(cfg.params, h)
 
     h = hash(cfg.kernel, h)
     h = hash(cfg.name, h)
@@ -1263,4 +1263,5 @@ module Dynamic
     end
     @inline get_codeinfos(args...) =
         Base.inferencebarrier(CompilerCaching.get_codeinfos)(args...)::Vector{Pair{CodeInstance,CodeInfo}}
+    @inline hash(x, h::UInt) = Base.inferencebarrier(Base.hash)(x, h)::UInt
 end

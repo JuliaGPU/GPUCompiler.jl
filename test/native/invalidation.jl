@@ -139,7 +139,12 @@ end
         ]
         # tested separately, as Julia's compiler, which this calls, depends on the other
         # functions that are extended below
-        irgen_fn = ((jobs,) -> GPUCompiler.irgen(jobs[1]), (Vector{CompilerJob},))
+        merge_functions = [
+            "irgen" => ((jobs,) -> GPUCompiler.irgen(jobs[1]), (Vector{CompilerJob},)),
+            "compile_unhooked" =>
+                ((output, jobs) -> GPUCompiler.compile_unhooked(output, jobs[1]),
+                 (Symbol, Vector{CompilerJob})),
+        ]
         function isvalid_code((f, types))
             mi = only(Base.specializations(only(methods(f, types))))
             isdefined(mi, :cache) || return false
@@ -150,13 +155,15 @@ end
             end
             return true
         end
-        for (name, (f, types)) in [functions; "irgen" => irgen_fn]
+        for (name, (f, types)) in [functions; merge_functions]
             precompile(f, types) && isvalid_code((f, types)) || error("$name does not compile")
         end
 
         struct FakeMap end
         Base.merge(::FakeMap, others...) = FakeMap()
-        irgen_valid_after_merge = isvalid_code(irgen_fn)
+        invalidated_after_merge = [
+            "$name (after merge)" for (name, f) in merge_functions if !isvalid_code(f)
+        ]
 
         struct Foo end
         Base.show(io::IO, ::Type{Foo}) = print(io, "Foo")
@@ -172,7 +179,7 @@ end
         Base.iterate(::Base.KeySet{<:Any, <:FakeDict}, state=1) = nothing
 
         invalidated = [name for (name, f) in functions if !isvalid_code(f)]
-        irgen_valid_after_merge || push!(invalidated, "irgen (after merge)")
+        append!(invalidated, invalidated_after_merge)
 
         # On Julia 1.12 and 1.13, `>=` methods also invalidate this code in other ways.
         if VERSION >= v"1.14-"
@@ -300,6 +307,8 @@ end
             G.method_table_view_world(::View) = UInt(0)
             CC.InferenceParams(::Interpreter) = CC.InferenceParams()
             CC.OptimizationParams(::Interpreter) = CC.OptimizationParams()
+            Base.hash(::Target, h::UInt) = hash(:test, h)
+            Base.hash(::Params, h::UInt) = hash(:test, h)
         end
         for name in setdiff(names(GPUCompiler.Dynamic; all=true),
                             [:Dynamic, :eval, :include,
