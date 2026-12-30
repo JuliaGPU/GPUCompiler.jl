@@ -2144,19 +2144,17 @@ end
     mod = @eval module $(gensym())
         kernel(ptr, x) = (unsafe_store!(ptr, x * x + 1f0); nothing)
     end
-    # line tables at debug level 1, full debug info at level 2.
+    # at debug level 1, only the directives that `ptxas` generates line tables from. sections
+    # with debug info are for level 2, as is `.target debug`, which disables optimizations.
     # (for an architecture that ptxas from CUDA 13 still supports)
-    for (debug_level, ptxas_flag) in ((1, "--generate-line-info"), (2, "--device-debug"))
+    for (debug_level, ptxas_flag) in ((0, ``), (1, "--generate-line-info"), (2, "--device-debug"))
         asm, _ = PTX.code_execution(mod.kernel, Tuple{Ptr{Float32},Float32};
                                     backend, cap=v"7.5", ptx=v"6.3", target_debuginfo=true,
                                     debug_level)
-        @test @filecheck begin
-            @check ".target sm_75, debug"
-            @check ".loc"
-            @check ".file {{[0-9]+}} \"{{.*}}pointer.jl\""
-            @check ".section .debug_info"
-            asm
-        end
+        @test occursin(r"\.target sm_75, debug", asm) == (debug_level == 2)
+        @test occursin(r"\.loc\s", asm) == (debug_level >= 1)
+        @test occursin(r"\.file\s+\d+ \".*pointer\.jl\"", asm) == (debug_level >= 1)
+        @test occursin(r"\.section\s+\.debug_info", asm) == (debug_level == 2)
 
         # ptxas accepts it with the flags CUDA.jl passes at that level
         CUDA_Compiler_jll.is_available() || continue
