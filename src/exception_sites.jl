@@ -8,10 +8,10 @@
 # `julia.gpu.exception_site_id` intrinsic, whose operands are the exception's name and
 # reason. those are ordinary string globals, so they survive caching of the runtime
 # library's bitcode, deferred compilation and linking. `finalize_exception_sites!` then
-# numbers the sites, at debug level 2 together with a backtrace derived from the location of
-# each reporting call after inlining. lastly, `merge_exception_sites!` gives every function a
-# single reporting call that all of its throw sites branch to: on some back-ends a throw site
-# costs per call or per block with side effects, not per instruction.
+# numbers the sites, together with a backtrace derived from the location of each reporting
+# call after inlining. lastly, `merge_exception_sites!` gives every function a single reporting
+# call that all of its throw sites branch to: on some back-ends a throw site costs per call or
+# per block with side effects, not per instruction.
 
 """
     ExceptionFrame(func, file, line)
@@ -28,7 +28,10 @@ end
     ExceptionSite(name, reason, frames)
 
 A throw site in device code, as reported to the host: the exception's `name`, the `reason`
-(possibly empty), and at debug level 2 the `frames` of the backtrace, innermost first.
+(possibly empty), and the `frames` of the backtrace, innermost first. The backtrace ends with
+a frame called `multiple call sites` where it could continue in several ways: when a function
+that isn't inlined is called from several places, and at debug level 1 also when inlining, or
+throwing the same exception repeatedly, results in several throw sites.
 
 Compiling a job that [`uses_exception_sites`](@ref) returns these as
 `meta.exception_sites`, indexed by the id that device code passes to the `exception_site`
@@ -222,19 +225,32 @@ end
 
 Give the throw sites in `mod` their ids. This needs to happen once `mod` is final: after
 linking, and after inlining that duplicates throw sites (which gives each copy its own
-backtrace). It can happen again, e.g. after inlining more, keeping the ids it already gave.
+backtrace, and at debug level 2 its own id). It can happen again, e.g. after inlining more,
+keeping the ids it already gave.
 """
 function finalize_exception_sites!(@nospecialize(job::CompilerJob), mod::LLVM.Module)
     intr = get(mod.functions, EXCEPTION_SITE_ID, nothing)
     intr === nothing && return false
 
+    # passing every site's own id takes an instruction per site, which back-ends may execute
+    # even when nothing is thrown. below debug level 2, exceptions shouldn't cost more than
+    # detecting them, so there sites that only differ by their backtrace share an id.
+    share = job.config.debug_level < 2
+    key(name, reason, frames) =
+        ExceptionSite(name, reason, share ? ExceptionFrame[] : frames)
+
     sites = read_exception_sites(mod)
-    ids = Dict{ExceptionSite,Int32}(site => i for (i, site) in enumerate(sites))
+    ids = Dict{ExceptionSite,Int32}(key(site.name, site.reason, site.frames) => i
+                                    for (i, site) in enumerate(sites))
     function site_id(name, reason, frames)
-        get!(ids, ExceptionSite(name, reason, frames)) do
+        id = get!(ids, key(name, reason, frames)) do
             push!(sites, ExceptionSite(name, reason, frames))
             length(sites) % Int32
         end
+        if share
+            sites[id] = ExceptionSite(name, reason, common_frames(sites[id].frames, frames))
+        end
+        return id
     end
 
     @dispose builder=IRBuilder() begin
@@ -244,12 +260,7 @@ function finalize_exception_sites!(@nospecialize(job::CompilerJob), mod::LLVM.Mo
             i === nothing && continue
 
             # identical sites that LLVM merged anyway share this call and its location
-            frames = if job.config.debug_level >= 2
-                ExceptionFrame[ExceptionFrame(String(frame.func), String(frame.file),
-                                              frame.line) for frame in backtrace(call)]
-            else
-                ExceptionFrame[]
-            end
+            frames = exception_frames(call)
             id = resolve_site_id!(builder, call.arguments[i], intr, frames, site_id)
             LLVM.operands(call)[i] = id
         end
@@ -278,6 +289,21 @@ function finalize_exception_sites!(@nospecialize(job::CompilerJob), mod::LLVM.Mo
 
     write_exception_sites!(mod, sites)
     return true
+end
+
+# the backtrace of a throw site, from the location of the call that reports it
+exception_frames(call::LLVM.CallInst) =
+    ExceptionFrame[ExceptionFrame(String(frame.func), String(frame.file), frame.line)
+                   for frame in backtrace(call)]
+
+# the backtrace of a site that stands for two: the innermost frames they have in common
+function common_frames(a::Vector{ExceptionFrame}, b::Vector{ExceptionFrame})
+    a == b && return a
+    n = 0
+    while n < min(length(a), length(b)) && a[n+1] == b[n+1]
+        n += 1
+    end
+    return push!(a[1:n], ExceptionFrame("multiple call sites", "unknown", 0))
 end
 
 function depends_on_site_id(val::LLVM.Value, intr::LLVM.Function, seen=Set{LLVM.Value}())
