@@ -58,7 +58,7 @@ function lower_syncscopes!(@nospecialize(job::CompilerJob), mod::LLVM.Module)
             parts === nothing || (name = first(parts))
         end
         # (by ID, as a scope named "system" is called like the default one)
-        new_scope = SyncScope(llvm_syncscope(target, name); context=context(inst))
+        new_scope = SyncScope(Dynamic.llvm_syncscope(target, name); context=context(inst))
         new_scope.id == scope.id && continue
         inst.syncscope = new_scope
         changed = true

@@ -108,14 +108,14 @@ function irgen(@nospecialize(job::CompilerJob))
 
     # minimal required optimization
     @tracepoint "rewrite" begin
-        if job.config.kernel && pass_by_value(job)
+        if job.config.kernel && Dynamic.pass_by_value(job)
             # pass all bitstypes by value; by default Julia passes aggregates by reference
             # (this improves performance, and is mandated by certain back-ends like SPIR-V).
             args = classify_arguments(job, entry.function_type)
             for arg in args
                 if arg.cc == BITS_REF
                     llvm_typ = convert(LLVMType, arg.typ)
-                    if pass_by_ref(job)
+                    if Dynamic.pass_by_ref(job)
                         attr = TypeAttribute(:byref, llvm_typ)
                     else
                         attr = TypeAttribute(:byval, llvm_typ)
@@ -158,7 +158,7 @@ function irgen(@nospecialize(job::CompilerJob))
             end
         end
 
-        can_throw(job) || lower_throw!(job, mod)
+        Dynamic.can_throw(job) || lower_throw!(job, mod)
         erase_exception_info!(mod)
 
         # resolve the `julia.gpu.debug_level` intrinsic (see `kernel_debug_level_value`) to
@@ -273,7 +273,7 @@ function emit_exception!(@nospecialize(job::CompilerJob), builder, name, inst;
     fun = bb.parent
     mod = fun.parent
 
-    if uses_exception_sites(job)
+    if Dynamic.uses_exception_sites(job)
         emit_exception_site!(job, builder, String(name), reason, inst)
         emit_trap!(job, builder, mod, inst)
         return
@@ -423,7 +423,7 @@ function lower_unreachable_control_flow!(@nospecialize(job::CompilerJob), mod::L
     # this inlining duplicated throw sites, and is the last change to the code that reports
     # exceptions, so give them their ids. merging them needs to happen before the traps that
     # end them are removed.
-    if uses_exception_sites(job)
+    if Dynamic.uses_exception_sites(job)
         changed |= finalize_exception_sites!(job, mod)
         changed |= merge_exception_sites!(job, mod)
     end
@@ -636,8 +636,9 @@ function classify_arguments(@nospecialize(job::CompilerJob), codegen_ft::LLVM.Fu
     codegen_types = codegen_ft.parameters
 
     args = ArgumentInfo[]
-    if post_optimization && kernel_state_type(job) !== Nothing
-        push!(args, (cc=KERNEL_STATE, typ=kernel_state_type(job), name=:kernel_state, idx=1))
+    state = post_optimization ? Dynamic.kernel_state_type(job) : Nothing
+    if state !== Nothing
+        push!(args, (cc=KERNEL_STATE, typ=state, name=:kernel_state, idx=1))
         codegen_i = 2
     else
         codegen_i = 1
@@ -872,7 +873,7 @@ function read_byval_in_place!(@nospecialize(job::CompilerJob), mod::LLVM.Module,
     # (kernels launched from device code have their address taken)
     isempty(LLVM.uses(f)) || return f
     dl = LLVM.datalayout(mod)
-    first_arg = kernel_state_type(job) === Nothing ? 1 : 2
+    first_arg = Dynamic.kernel_state_type(job) === Nothing ? 1 : 2
     params = [i for (i, param) in enumerate(f.parameters)
               if i >= first_arg && !isempty(read_only_copies(dl, param, calls))]
     isempty(params) && return f
@@ -1220,7 +1221,7 @@ end
 function (self::AddKernelState)(mod::LLVM.Module)
     # check if we even need a kernel state argument
     self.job.config.kernel || return false
-    state = kernel_state_type(self.job)
+    state = Dynamic.kernel_state_type(self.job)
     if state === Nothing
         return false
     end
@@ -1428,7 +1429,7 @@ function (self::LowerKernelState)(fun::LLVM.Function)
     changed = false
 
     # check if we even need a kernel state argument
-    state = kernel_state_type(self.job)
+    state = Dynamic.kernel_state_type(self.job)
     if state === Nothing
         return false
     end
@@ -1781,7 +1782,7 @@ function kernel_state_to_reference!(@nospecialize(job::CompilerJob), mod::LLVM.M
     ft = f.function_type
 
     # check if we even need a kernel state argument
-    state = kernel_state_type(job)
+    state = Dynamic.kernel_state_type(job)
     if state === Nothing
         return f
     end

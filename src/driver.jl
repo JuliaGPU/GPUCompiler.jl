@@ -161,7 +161,7 @@ function compile_unhooked(output::Symbol, @nospecialize(job::CompilerJob);
         job.config.validate && check_invocation(job)
     end
 
-    prepare_job!(job)
+    Dynamic.prepare_job!(job)
 
 
     ## LLVM IR
@@ -286,8 +286,8 @@ compile_deferred(@nospecialize(nested_job::CompilerJob)) =
 # the job that compiles a request as part of `job`. it keeps every definition: only the
 # requesting compilation strips to its entry point, once it is done with the linked module.
 function nest_deferred_job(@nospecialize(dyn_job::CompilerJob), @nospecialize(job::CompilerJob))
-    target = nest_target(dyn_job.config.target, job.config.target)
-    params = nest_params(dyn_job.config.params, job.config.params)
+    target = Dynamic.nest_target(dyn_job.config.target, job.config.target)
+    params = Dynamic.nest_params(dyn_job.config.params, job.config.params)
     config = CompilerConfig(dyn_job.config; toplevel=false, only_entry=false, target, params)
     return CompilerJob(dyn_job; config)
 end
@@ -300,7 +300,7 @@ function deferred_job(@nospecialize(spec), @nospecialize(job::CompilerJob))
         return spec.world == job.world ? spec : CompilerJob(spec; world=job.world)
     end
     ft, tt = spec
-    return CompilerJob(methodinstance(ft, tt, method_table_view(job)), job.config, job.world)
+    return CompilerJob(methodinstance(ft, tt, Dynamic.method_table_view(job)), job.config, job.world)
 end
 
 # Requests, e.g. for deferred code generation or external calls, are calls of methods that
@@ -482,7 +482,7 @@ end
 
     # finalize the current module. this needs to happen before linking deferred modules,
     # since those modules have been finalized themselves, and we don't want to re-finalize.
-    entry = finish_module!(job, ir, entry)
+    entry = Dynamic.finish_module!(job, ir, entry)
 
     # point the debug info of Base and stdlib sources at the installed files
     job.config.strip || resolve_source_paths!(ir)
@@ -605,7 +605,7 @@ end
 
     if job.config.toplevel && job.config.libraries
         @tracepoint "Library linking" begin
-            @tracepoint "target libraries" link_libraries!(job, ir)
+            @tracepoint "target libraries" Dynamic.link_libraries!(job, ir)
             @tracepoint "device libraries" link_device_libraries!(job, ir, relocations;
                                                                   legalized=false)
         end
@@ -647,12 +647,12 @@ end
                 run!(InternalizePass(; preserved_gvs), ir, tm)
             end
 
-            prepare_device_ir!(job, ir)
-            finish_linked_module!(job, ir)
+            Dynamic.prepare_device_ir!(job, ir)
+            Dynamic.finish_linked_module!(job, ir)
             lower_syncscopes!(job, ir)
 
             # Resolve early so optimization sees concrete values.
-            resolve_early = resolve_relocations && relocation_lowering(job) === :bake
+            resolve_early = resolve_relocations && Dynamic.relocation_lowering(job) === :bake
             if resolve_early
                 prune_dead_relocations!(ir, relocations)
                 bake_relocations!(ir, relocations)
@@ -738,7 +738,7 @@ function finish_llvm!(@nospecialize(job::CompilerJob), ir::LLVM.Module, entry_fn
             # we want to finish the module after optimization, so we cannot do so
             # during deferred code generation. instead, process the deferred jobs
             # here.
-            entry = finish_ir!(job, ir, entry)
+            entry = Dynamic.finish_ir!(job, ir, entry)
             for (job′, fn′) in entrypoints
                 job′ === job && continue
                 Base.invoke_in_world(kernel_worlds[job′], finish_ir!, job′, ir,
@@ -746,7 +746,7 @@ function finish_llvm!(@nospecialize(job::CompilerJob), ir::LLVM.Module, entry_fn
             end
 
             # back-ends that inline throwing code into kernels did this during `finish_ir!`
-            if uses_exception_sites(job)
+            if Dynamic.uses_exception_sites(job)
                 finalize_exception_sites!(job, ir)
                 merge_exception_sites!(job, ir)
                 exception_sites = take_exception_sites!(ir)
@@ -778,7 +778,7 @@ function finish_llvm!(@nospecialize(job::CompilerJob), ir::LLVM.Module, entry_fn
     # fully-resolved `:llvm` result; its loads are collected and resolved in
     # `prepare_execution!`, which remains an idempotent safety net for the other strategies
     # (and for direct `emit_asm` callers).
-    if job.config.toplevel && relocation_lowering(job) !== :bake
+    if job.config.toplevel && Dynamic.relocation_lowering(job) !== :bake
         @tracepoint "cglobal relocations" begin
             collect_cglobal_relocations!(job, ir, relocations)
             prune_dead_relocations!(ir, relocations)
@@ -789,17 +789,10 @@ function finish_llvm!(@nospecialize(job::CompilerJob), ir::LLVM.Module, entry_fn
         @tracepoint "verification" verify(ir)
     end
 
-    # XXX: before Julia 1.13.5, the precompiled keyword wrapper of `emit_llvm` can keep
-    #      the return type inferred while `uses_exception_sites` only had its fallback, so
-    #      callers drop `exception_sites` after a back-end defines its own method. hiding
-    #      the call from inference makes the return type cover both shapes of the metadata.
-    #      fixed by JuliaLang/julia#64702.
-    @static if VERSION < v"1.13.5"
-        with_sites = job.config.toplevel &&
-                     Base.inferencebarrier(uses_exception_sites(job))::Bool
-    else
-        with_sites = job.config.toplevel && uses_exception_sites(job)
-    end
+    # hiding this call also makes the return type cover both shapes of the metadata. before
+    # Julia 1.13.5 (JuliaLang/julia#64702), callers could otherwise drop `exception_sites`
+    # after a back-end defines its own method.
+    with_sites = job.config.toplevel && Dynamic.uses_exception_sites(job)
     if with_sites
         return ir, (; entry, compiled, relocations, exception_sites, param_spill)
     end

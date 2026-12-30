@@ -64,7 +64,7 @@ is_llvmgpu(lib::LLVM.Library=LLVM.library()) =
 
 # whether `job` moves to libLLVMGPU. nested jobs don't, but are linked into one that does.
 uses_llvmgpu(@nospecialize(job::CompilerJob)) =
-    job.config.toplevel && is_llvmgpu(llvm_library(job.config.target))
+    job.config.toplevel && is_llvmgpu(Dynamic.llvm_library(job.config.target))
 
 
 ## moving modules

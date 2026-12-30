@@ -10,7 +10,7 @@
 # the Julia argument types of a runtime method for a specific job, resolving
 # target-dependent placeholders (see `Runtime.StringPointer`)
 function runtime_types(@nospecialize(job::CompilerJob), rt::DeviceLibraryMethod)
-    Runtime.resolve_types(rt.types, runtime_cstring_type(job))
+    Runtime.resolve_types(rt.types, Dynamic.runtime_cstring_type(job))
 end
 
 function runtime_function_type(@nospecialize(job::CompilerJob),
@@ -104,7 +104,7 @@ end
 @locked function load_runtime(@nospecialize(job::CompilerJob))
     mod = LLVM.Module("GPUCompiler run-time library")
     relocs = Relocations()
-    for lib in (core_runtime_library(), runtime_library(runtime_module(job))),
+    for lib in (core_runtime_library(), runtime_library(Dynamic.runtime_module(job))),
         method in lib.methods
         bitcode, f_relocs = library_function(job, method; legalized=false)
         link_relocatable!(mod, relocs, parse(LLVM.Module, MemoryBuffer(bitcode)), f_relocs)

@@ -500,7 +500,7 @@ function lower_throw_extra!(@nospecialize(job::CompilerJob), mod::LLVM.Module)
 
     for f in mod.functions
         # an override that throws with `@gputhrow` reports what it throws itself
-        uses_exception_sites(job) && reports_exception_site(f) && continue
+        Dynamic.uses_exception_sites(job) && reports_exception_site(f) && continue
         f_name = f.name
         for fn in throw_functions
             if occursin(fn, f_name)

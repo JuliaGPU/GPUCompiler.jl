@@ -261,7 +261,7 @@ end
 # the new entry point and the `ParamSpillPlan`, or throws a `ParamBudgetError`.
 function spill_params!(@nospecialize(job::CompilerJob), mod::LLVM.Module, entry::LLVM.Function)
     budget = job.config.kernel_param_budget::Int
-    as = param_spill_address_space(job)
+    as = Dynamic.param_spill_address_space(job)
 
     dl = LLVM.datalayout(mod)
     ft = entry.function_type
@@ -272,7 +272,7 @@ function spill_params!(@nospecialize(job::CompilerJob), mod::LLVM.Module, entry:
     # into a parameter of (a struct containing) the aggregate type.
     byval_types = Vector{Union{Nothing,LLVMType}}(nothing, length(ft.parameters))
     slots = Tuple{Int,Int}[]
-    state = kernel_state_type(job)
+    state = Dynamic.kernel_state_type(job)
     if state !== Nothing
         T_state = convert(LLVMType, state)
         push!(slots, (LLVM.abi_size(dl, T_state), LLVM.abi_alignment(dl, T_state)))

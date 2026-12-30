@@ -240,9 +240,9 @@ const RELOCATION_TABLE_FIELD = :reloc_table
 
 function relocation_table_pointer(@nospecialize(job::CompilerJob{MetalCompilerTarget}),
                                   builder::IRBuilder, fun::LLVM.Function)
-    state = kernel_state_type(job)
+    state = Dynamic.kernel_state_type(job)
     field = state === Nothing ? nothing :
-            findfirst(isequal(RELOCATION_TABLE_FIELD), fieldnames(state))
+            findfirst(isequal(RELOCATION_TABLE_FIELD), fieldnames(state))::Union{Nothing,Int}
     field === nothing &&
         error("""Metal delivers relocations through the kernel state, so its type must have a
                  `$(RELOCATION_TABLE_FIELD)::Core.LLVMPtr{UInt64, 1}` field; got $(latest_string(state)).""")
@@ -582,10 +582,10 @@ function finish_ir!(@nospecialize(job::CompilerJob{MetalCompilerTarget}), mod::L
 
     # `lower_air!` inlines throwing code into kernels, which duplicates throw sites. do it
     # before the sites get their ids, so that each copy gets its own (with its own backtrace)
-    uses_exception_sites(job) && inline_unreachable_control_flow!(job, mod)
+    Dynamic.uses_exception_sites(job) && inline_unreachable_control_flow!(job, mod)
 
     # convert the kernel state argument to a reference
-    if job.config.kernel && kernel_state_type(job) !== Nothing
+    if job.config.kernel && Dynamic.kernel_state_type(job) !== Nothing
         entry = kernel_state_to_reference!(job, mod, entry)
     end
 
@@ -1578,7 +1578,7 @@ function add_global_address_spaces!(@nospecialize(job::CompilerJob), mod::LLVM.M
         gv.constant || continue
         gv.value_type.addrspace == 0 || continue
 
-        new_addrspace = metal_global_constant_addrspace(job, gv)
+        new_addrspace = Dynamic.metal_global_constant_addrspace(job, gv)
         new_addrspace == gv.value_type.addrspace && continue
 
         gv_ty = gv.global_value_type

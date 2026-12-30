@@ -74,14 +74,14 @@ Choose libraries using only `job.config`. Redefining a Julia method affects subs
 compilations, but doesn't invalidate kernels that already include it.
 """
 device_libraries(@nospecialize(job::CompilerJob)) =
-    uses_julia_runtime(job) ? () : (runtime_library(runtime_module(job)),)
+    Dynamic.uses_julia_runtime(job) ? () : (runtime_library(Dynamic.runtime_module(job)),)
 
 @public DeviceLibrary, JuliaLibrary, BitcodeLibrary, DeviceLibraryMethod
 @public device_libraries, runtime_library
 
 function all_device_libraries(@nospecialize(job::CompilerJob))
-    libraries = DeviceLibrary[device_libraries(job)...]
-    uses_julia_runtime(job) || pushfirst!(libraries, core_runtime_library())
+    libraries = DeviceLibrary[Dynamic.device_libraries(job)...]
+    Dynamic.uses_julia_runtime(job) || pushfirst!(libraries, core_runtime_library())
     return libraries
 end
 
@@ -161,13 +161,13 @@ function library_method_instance(@nospecialize(job::CompilerJob), method::Device
     # AOT compilation never sees them (JuliaGPU/GPUCompiler.jl#611).
     source = generic_methodinstance(
         typeof(method.def), Base.to_tuple_type(runtime_types(job, method)), job.world;
-        method_table_view=method_table_view(job))
+        method_table_view=Dynamic.method_table_view(job))
     source === nothing && error("No method matches device-library function '$(method.name)'")
     return source
 end
 
 function library_function_results(@nospecialize(job::CompilerJob))
-    ci = job_code_instance(job)
+    ci = Dynamic.job_code_instance(job)
     ci === nothing && return nothing
     @static if HAS_INTEGRATED_CACHE
         supports_relocatable_ir() &&
@@ -217,9 +217,9 @@ end
 function legalize_library_function(@nospecialize(job::CompilerJob),
                                    method::DeviceLibraryMethod, mod::LLVM.Module,
                                    relocs::Relocations, opt_level::Union{Nothing,Int})
-    prepare_device_ir!(job, mod)
+    Dynamic.prepare_device_ir!(job, mod)
     opt_level === nothing || optimize_julia_ir!(job, mod, relocs; opt_level)
-    legalize_device_ir!(job, mod)
+    Dynamic.legalize_device_ir!(job, mod)
     f = get(mod.functions, method.llvm_name, nothing)
     (f === nothing || isdeclaration(f)) &&
         error("Legalizing device-library function '$(method.name)' removed its definition")
@@ -377,7 +377,7 @@ end
 # Return whether legalization pulled in definitions that need further optimization.
 function legalize_and_link!(@nospecialize(job::CompilerJob), mod::LLVM.Module,
                             relocs::Relocations)
-    legalize_device_ir!(job, mod)
+    Dynamic.legalize_device_ir!(job, mod)
 
     definitions() = Iterators.flatten((Iterators.filter(!isdeclaration, mod.functions),
                                        Iterators.filter(!isdeclaration, mod.globals),
@@ -399,7 +399,7 @@ function legalize_and_link!(@nospecialize(job::CompilerJob), mod::LLVM.Module,
 
     if imported
         # Late imports missed the caller's target preparation and CPU feature folding.
-        prepare_device_ir!(job, mod)
+        Dynamic.prepare_device_ir!(job, mod)
         CPUFeatures(job)(mod)
         lower_syncscopes!(job, mod)
     end
