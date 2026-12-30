@@ -218,6 +218,7 @@ function legalize_library_function(@nospecialize(job::CompilerJob),
                                    method::DeviceLibraryMethod, mod::LLVM.Module,
                                    relocs::Relocations, opt_level::Union{Nothing,Int})
     Dynamic.prepare_device_ir!(job, mod)
+    mark_convergent!(job, mod)
     opt_level === nothing || optimize_julia_ir!(job, mod, relocs; opt_level)
     Dynamic.legalize_device_ir!(job, mod)
     f = get(mod.functions, method.llvm_name, nothing)
@@ -402,6 +403,7 @@ function legalize_and_link!(@nospecialize(job::CompilerJob), mod::LLVM.Module,
         Dynamic.prepare_device_ir!(job, mod)
         CPUFeatures(job)(mod)
         lower_syncscopes!(job, mod)
+        mark_convergent!(job, mod)
     end
     return imported
 end

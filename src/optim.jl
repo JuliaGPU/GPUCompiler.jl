@@ -29,6 +29,72 @@ function apply_fastmath!(mod::LLVM.Module)
     return
 end
 
+"""
+    mark_convergent!(job::CompilerJob, mod::LLVM.Module)
+
+Mark every function in `mod` that can execute a convergent operation, like a barrier or a
+sub-group vote, as `convergent`. The result of such an operation depends on which threads
+execute it together, so LLVM must not change the control flow it depends on. LLVM knows that
+about the operation, but when it transforms a call to a function that hasn't been inlined,
+it only looks at the attributes of the call and of that function, not at the code in it.
+
+LLVM never adds the attribute to a function, but leaves that to the front-end. Clang marks all
+device code, and has LLVM remove the attribute from functions that don't need it. We don't run
+the pass that does so, and it wouldn't be sufficient: it ignores calls through a pointer that
+aren't marked themselves, and doesn't remove the `nomerge` that we need before LLVM 17.
+
+Call this before optimizing a module, once the functions it calls have been linked. It is
+safe to repeat.
+"""
+function mark_convergent!(@nospecialize(job::CompilerJob), mod::LLVM.Module)
+    # before LLVM 17, SimplifyCFG merges convergent calls, unless they are `nomerge`.
+    # EarlyCSE and GVN merge those that only read memory, which no attribute prevents.
+    attrs = [EnumAttribute("convergent")]
+    LLVM.version(Dynamic.llvm_library(job.config.target)) < v"17" &&
+        push!(attrs, EnumAttribute("nomerge"))
+
+    marked = Set{LLVM.Function}()
+    worklist = LLVM.Value[]
+    function mark!(f::LLVM.Function)
+        f in marked && return
+        append!(f.function_attributes, attrs)
+        push!(marked, f)
+        push!(worklist, f)
+    end
+
+    # find the convergent operations: functions, typically intrinsics, and individual calls,
+    # e.g., of inline assembly. a call through a pointer can end up in any function.
+    has_threads = !(job.config.target isa Union{NativeCompilerTarget,BPFCompilerTarget})
+    for f in mod.functions
+        haskey(f.function_attributes, :convergent) && mark!(f)
+        for bb in f.blocks, inst in bb.instructions
+            inst isa LLVM.CallBase || continue
+            if haskey(inst.function_attributes, :convergent) ||
+               (has_threads && !(inst.called_operand isa LLVM.Constant))
+                append!(inst.function_attributes, attrs)
+                mark!(f)
+            end
+        end
+    end
+
+    # propagate to the callers
+    while !isempty(worklist)
+        callee = pop!(worklist)
+        for use in callee.uses
+            user = use.user
+            if user isa LLVM.CallBase && user.called_operand == callee
+                # LLVM only looks for attributes on a function that is called directly
+                callee isa LLVM.Function || append!(user.function_attributes, attrs)
+                mark!(user.parent.parent)
+            elseif user isa Union{ConstantExpr,LLVM.GlobalAlias}
+                # an alias, or a cast of the function to another type
+                push!(worklist, user)
+            end
+        end
+    end
+    return
+end
+
 # Pick the peephole pass according to the `instcombine` optimization option. Defaults to
 # `InstCombinePass` to match LLVM's standard pipeline; `InstSimplifyPass` is the fallback
 # for back-ends that need only the simplification subset.

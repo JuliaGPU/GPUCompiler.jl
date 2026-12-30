@@ -2078,7 +2078,7 @@ end
     end
 
     @test @filecheck begin
-        @check "attributes #{{.}} = { convergent }"
+        @check "attributes #{{.}} = { convergent{{.*}} }"
         Native.code_llvm(mod.convergent_barrier, Tuple{}; dump_module=true, raw=true)
     end
 end

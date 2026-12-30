@@ -650,6 +650,7 @@ end
             Dynamic.prepare_device_ir!(job, ir)
             Dynamic.finish_linked_module!(job, ir)
             lower_syncscopes!(job, ir)
+            mark_convergent!(job, ir)
 
             # Resolve early so optimization sees concrete values.
             resolve_early = resolve_relocations && Dynamic.relocation_lowering(job) === :bake

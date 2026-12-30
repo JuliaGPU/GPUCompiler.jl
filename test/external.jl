@@ -68,6 +68,13 @@
         Native.code_llvm(mod.kernel, Tuple{Ptr{Float32}}; dump_module=true)
     end
 
+    # the library's code can contain, e.g., barriers
+    @test @filecheck begin
+        @check "declare float @square(float) {{.*}}#[[ATTRS:[0-9]+]]"
+        @check "attributes #[[ATTRS]] = { {{.*}}convergent"
+        Native.code_llvm(mod.kernel, Tuple{Ptr{Float32}}; dump_module=true, raw=true)
+    end
+
     @test_throws "called from both library" libraries(mod.clash)
     @test_throws "called from both library" libraries(mod.forced_clash)
     @test_throws "called with different signatures" libraries(mod.mismatch)

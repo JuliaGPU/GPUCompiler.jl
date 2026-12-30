@@ -1393,6 +1393,7 @@ function rewrite_state_uses!(f, ft, state_intr, state_intr_ft)
                 new_val = call!(builder, val.called_type, val.called_operand, new_args,
                                 val.operand_bundles)
                 new_val.callconv = val.callconv
+                copy_call_attributes!(new_val, val)
 
                 replace_uses!(val, new_val)
                 @assert isempty(val.uses)
@@ -1409,10 +1410,10 @@ function rewrite_state_uses!(f, ft, state_intr, state_intr_ft)
 end
 
 # keep the attributes that keep the report of a throw site out of line until it is
-# finalized (see `emit_exception_site!`). others may refer to arguments by index, which the
-# rewrites above shift.
-function copy_call_attributes!(new_call::LLVM.CallInst, call::LLVM.CallInst)
-    for kind in (:noinline, :nomerge)
+# finalized (see `emit_exception_site!`), and those of convergent operations (see
+# `mark_convergent!`). others may refer to arguments by index, which the rewrites above shift.
+function copy_call_attributes!(new_call::LLVM.CallInst, call::LLVM.CallBase)
+    for kind in (:noinline, :nomerge, :convergent)
         haskey(call.function_attributes, kind) &&
             push!(new_call.function_attributes, EnumAttribute(String(kind)))
     end

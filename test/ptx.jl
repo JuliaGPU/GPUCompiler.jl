@@ -376,6 +376,76 @@ end
     end
 end
 
+@testset "convergent functions" begin
+    mod = @eval module $(gensym())
+        barrier() = Base.llvmcall(("""
+            define void @entry() alwaysinline {
+                call void asm sideeffect "barrier.sync 0;", ""() convergent
+                ret void
+            }""", "entry"), Nothing, Tuple{})
+        @noinline function synchronize(ptr, x)
+            unsafe_store!(ptr, x)
+            barrier()
+            return
+        end
+        @noinline function indirectly(ptr, x)
+            synchronize(ptr, x)
+            unsafe_store!(ptr, x + 1)
+            return
+        end
+        @noinline function ordinary(ptr, x)
+            unsafe_store!(ptr, x)
+            return
+        end
+
+        # all threads execute the call, between two branches on the same condition
+        function common(f, ptr, cond)
+            x = cond ? unsafe_load(ptr) : 1
+            f(ptr, x)
+            cond && unsafe_store!(ptr, 0)
+            return
+        end
+        common_synchronize(ptr, cond) = common(synchronize, ptr, cond)
+        common_indirectly(ptr, cond) = common(indirectly, ptr, cond)
+        common_ordinary(ptr, cond) = common(ordinary, ptr, cond)
+
+        # the threads of each branch execute their own call
+        function separate(f, ptr, cond)
+            if cond
+                f(ptr, 1)
+                unsafe_store!(ptr, 2, 2)
+            else
+                f(ptr, 1)
+                unsafe_store!(ptr, 3, 3)
+            end
+            return
+        end
+        separate_synchronize(ptr, cond) = separate(synchronize, ptr, cond)
+        separate_ordinary(ptr, cond) = separate(ordinary, ptr, cond)
+        separate_inlined(ptr, cond) = separate((_, _) -> barrier(), ptr, cond)
+
+        # calls through a pointer, which can end up in any function
+        function separate_pointer(ptr, cond)
+            fptr = unsafe_load(Ptr{Ptr{Cvoid}}(ptr))
+            fptr == C_NULL && return
+            separate((_, x) -> ccall(fptr, Cvoid, (Int,), x), ptr, cond)
+        end
+    end
+    calls(f, callee) =
+        count(callee, sprint(io -> PTX.code_llvm(io, f, Tuple{Ptr{Int},Bool}; backend, kernel=true)))
+
+    # LLVM doesn't duplicate the call into the branches
+    @test calls(mod.common_synchronize, r"call .*synchronize") == 1
+    @test calls(mod.common_indirectly, r"call .*indirectly") == 1
+    @test calls(mod.common_ordinary, r"call .*ordinary") == 2
+
+    # LLVM doesn't merge the calls
+    @test calls(mod.separate_synchronize, r"call .*synchronize") == 2
+    @test calls(mod.separate_inlined, r"call void asm") == 2
+    @test calls(mod.separate_pointer, r"call void %") == 2
+    @test calls(mod.separate_ordinary, r"call .*ordinary") == 1
+end
+
 @testset "atomic validation" begin
     # validate textual IR, with NVPTX's synchronization scopes, for a PTX target
     function validate_atomics(body; cap, ptx=v"8.4", system_atomics=true)
