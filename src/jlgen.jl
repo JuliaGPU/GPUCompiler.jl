@@ -786,6 +786,13 @@ const JL_EMIT_NATIVE_TAKES_CI_ORDER = Libdl.dlsym(
     CompilationPolicyExtern = 1
 end
 
+function check_world(@nospecialize(job::CompilerJob))
+    method = job.source.def::Method
+    if method.primary_world > job.world
+        error("Cannot compile $(latest_string(job.source)) for world $(job.world); method is only valid from world $(method.primary_world) onwards")
+    end
+end
+
 """
     precompile(job::CompilerJob)
 
@@ -793,9 +800,7 @@ Compile the GPUCompiler job. In particular this will run inference using the for
 abstract interpreter.
 """
 function Base.precompile(@nospecialize(job::CompilerJob))
-    if job.source.def.primary_world > job.world
-        error("Cannot compile $(latest_string(job.source)) for world $(job.world); method is only valid from world $(job.source.def.primary_world) onwards")
-    end
+    check_world(job)
     invoke_compiler(job) do job
         Dynamic.drive_inference!(Dynamic.get_interpreter(job), job.source)
     end
@@ -1016,9 +1021,7 @@ function merge_functions!(mod::LLVM.Module, kept, dup)
 end
 
 function compile_method_instance(@nospecialize(job::CompilerJob))
-    if job.source.def.primary_world > job.world
-        error("Cannot compile $(latest_string(job.source)) for world $(job.world); method is only valid from world $(job.source.def.primary_world) onwards")
-    end
+    check_world(job)
 
     # drive inference
     interp = Dynamic.get_interpreter(job)

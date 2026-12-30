@@ -66,9 +66,9 @@ end
     # Packages extend `show(::IO, ::Type)`, which should not invalidate the compiler just
     # because it prints types in, e.g., error messages. That happens when those types are not
     # known, so compile functions that use containers of values. The same goes for other
-    # functions that packages extend, like `startswith` (Tables.jl), `!=` (ReverseDiff.jl),
-    # `convert` to tuples (which errors are), `merge` (DataStructures.jl), or `sizeof` of types
-    # (FortranFiles.jl).
+    # functions that packages extend, like `startswith` (Tables.jl), `!=` and `>`
+    # (ReverseDiff.jl), `convert` to tuples (which errors are), `merge` (DataStructures.jl),
+    # or `sizeof` of types (FortranFiles.jl).
     script = raw"""
         using GPUCompiler, LLVM
 
@@ -128,6 +128,8 @@ end
                  (Vector{DataType}, Vector{LLVM.LLVMType})),
             "backtrace" =>
                 (call -> GPUCompiler.backtrace(call), (LLVM.CallInst,)),
+            "check_world" =>
+                (jobs -> GPUCompiler.check_world(jobs[1]), (Vector{CompilerJob},)),
         ]
         # tested separately, as Julia's compiler, which this calls, depends on the other
         # functions that are extended below
@@ -154,6 +156,7 @@ end
         Base.show(io::IO, ::Type{Foo}) = print(io, "Foo")
         Base.startswith(::Foo, ::AbstractString) = false
         Base.:(!=)(::Foo, ::Integer) = true
+        Base.:(>)(::Foo, ::Integer) = false
         Base.convert(::Type{T}, ::Foo) where {T<:Tuple} = error()
         Base.sizeof(::Type{Foo}) = 8
         struct Index <: Integer end
