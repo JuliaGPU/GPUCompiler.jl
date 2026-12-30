@@ -213,7 +213,13 @@ end
     line = first(methods(mod.kernel)).line
     sites(debug_level) = PTX.code_execution(mod.kernel, types; backend, exception_sites=true,
                                             debug_level)[2].exception_sites
-    @test [frame.func for frame in only(sites(1)).frames] == ["check", "multiple call sites"]
+    # (listing how it could continue)
+    site = only(sites(1))
+    @test [frame.func for frame in site.frames] == ["check", "multiple call sites"]
+    @test [[(frame.func, frame.line) for frame in caller] for caller in site.callers] ==
+          [[("kernel", line + 1)], [("kernel", line + 3)]]
+    @test occursin(r"\[1\] check at .*\nCalled from one of:\n  - kernel at .*:\d+\n  - kernel at .*:\d+$",
+                   sprint(GPUCompiler.show_backtrace, site))
     @test sort([[(frame.func, frame.line) for frame in site.frames[2:end]] for site in sites(2)]) ==
           [[("kernel", line + 1)], [("kernel", line + 3)]]
     @test @filecheck begin
@@ -221,6 +227,67 @@ end
         @check_not "phi"
         @check "store i32 1"
         PTX.code_llvm(mod.kernel, types; backend, exception_sites=true, kernel=true, debug_level=1)
+    end
+
+    # functions that aren't inlined have a single site, at any debug level
+    mod = @eval module $(gensym())
+        import ..GPUCompiler
+        @noinline fail() = GPUCompiler.@gputhrow "Error" "reason"
+        function kernel(p, i)
+            i == 1 && fail(); unsafe_store!(p, i, 1)
+            i == 2 && fail(); unsafe_store!(p, i, 2)
+            i == 3 && fail(); unsafe_store!(p, i, 3)
+            i == 4 && fail(); unsafe_store!(p, i, 4)
+            i == 5 && fail(); unsafe_store!(p, i, 5)
+            return
+        end
+    end
+    for debug_level in (1, 2)
+        site = only(sites(debug_level))
+        @test [frame.func for frame in site.frames] == ["fail", "multiple call sites"]
+        @test all(caller -> only(caller).func == "kernel", site.callers)
+        # only some are listed
+        @test endswith(sprint(GPUCompiler.show_backtrace, site), "\n  - ...")
+    end
+
+    # only the calls to such a function are listed. walking every path to the kernel would take
+    # exponential time here, as the last function can call the first one again
+    mod = @eval module $(gensym()) end
+    row(n) = Symbol(:row, n)
+    @eval mod import ..GPUCompiler
+    @eval mod @noinline function $(row(30))(i)
+        i < 0 && GPUCompiler.@gputhrow "Error" "reason"
+        return i > 1000 ? $(row(1))(i - 1)::Int : i
+    end
+    for n in 29:-1:1
+        @eval mod @noinline function $(row(n))(i)
+            a = $(row(n + 1))(i)::Int
+            b = $(row(n + 1))(i + 1)::Int
+            return a + b
+        end
+    end
+    @eval mod kernel(p, i) = (unsafe_store!(p, $(row(1))(i)); nothing)
+    for debug_level in (1, 2)
+        site = only(sites(debug_level))
+        @test [frame.func for frame in site.frames] == ["row30", "multiple call sites"]
+        @test [[frame.func for frame in caller] for caller in site.callers] ==
+              [["row29", "multiple call sites"], ["row29", "multiple call sites"]]
+        @test allunique(first(caller).line for caller in site.callers)
+    end
+
+    # one backtrace can also be the start of another, or be missing
+    frames = [GPUCompiler.ExceptionFrame("f$i", "file", i) for i in 1:2]
+    merged(a, b) = GPUCompiler.merge_backtraces(GPUCompiler.ExceptionSite("Error", "", a),
+                                                GPUCompiler.ExceptionSite("Error", "", b))
+    @test sprint(GPUCompiler.show_backtrace, merged(frames[1:1], frames)) ==
+          "\nStacktrace:\n [1] f1 at file:1\nCalled from one of:\n  - f2 at file:2\n  - unknown"
+    @test sprint(GPUCompiler.show_backtrace, merged(empty(frames), frames[1:1])) ==
+          "\nThrown from one of:\n  - f1 at file:1\n  - unknown"
+    @test merged(frames, frames).callers == []
+    let a = GPUCompiler.ExceptionSite("Error", "", frames[1:1]),
+        b = GPUCompiler.ExceptionSite("Error", "", frames)
+        ab = GPUCompiler.merge_backtraces(a, b)
+        @test GPUCompiler.merge_backtraces(ab, a) == GPUCompiler.merge_backtraces(ab, b) == ab
     end
 end
 
