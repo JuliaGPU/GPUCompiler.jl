@@ -381,8 +381,8 @@ end
     end
     _, meta = GCN.code_execution(mod.kernel, Tuple{Ptr{Int},Int};
                                  exception_sites=true, debug_level=1)
-    @test meta.exception_sites ==
-          [GPUCompiler.ExceptionSite("BoundsError", "Out-of-bounds array access", [])]
+    site = only(meta.exception_sites)
+    @test (site.name, site.reason) == ("BoundsError", "Out-of-bounds array access")
 end
 
 @testset "kernarg address space for byref parameters" begin

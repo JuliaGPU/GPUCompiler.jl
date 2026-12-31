@@ -145,18 +145,18 @@ end
         PTX.code_llvm(mod.kernel, types; backend, exception_sites=true, kernel=true, debug_level=1)
     end
 
-    _, meta = PTX.code_execution(mod.kernel, types; backend, exception_sites=true, debug_level=1)
-    @test sort(meta.exception_sites; by=site -> site.name) ==
-          [GPUCompiler.ExceptionSite("FirstError", "first reason", []),
-           GPUCompiler.ExceptionSite("SecondError", "second reason", [])]
-
     # with backtraces, which start at the caller of `@gputhrow`
-    _, meta = PTX.code_execution(mod.kernel, types; backend, exception_sites=true, debug_level=2)
-    @test length(meta.exception_sites) == 2
-    for site in meta.exception_sites
-        frame = only(site.frames)
-        @test frame.func == "kernel"
-        @test frame.line == line + (site.name == "FirstError" ? 1 : 2)
+    for debug_level in (1, 2)
+        _, meta = PTX.code_execution(mod.kernel, types; backend, exception_sites=true,
+                                     debug_level)
+        sites = sort(meta.exception_sites; by=site -> site.name)
+        @test [(site.name, site.reason) for site in sites] ==
+              [("FirstError", "first reason"), ("SecondError", "second reason")]
+        for (i, site) in enumerate(sites)
+            frame = only(site.frames)
+            @test frame.func == "kernel"
+            @test frame.line == line + i
+        end
     end
 
     # at debug level 0, nothing is known about the exception
@@ -196,7 +196,99 @@ end
     _, meta = PTX.code_execution(mod.kernel, Tuple{Ptr{Int},Int};
                                  backend, exception_sites=true, debug_level=1)
     @test length(meta.exception_sites) == 2
-    @test GPUCompiler.ExceptionSite("Error", "reason", []) in meta.exception_sites
+    @test any(site -> (site.name, site.reason) == ("Error", "reason"), meta.exception_sites)
+
+    # throwing the same exception from several places only costs an id for each at level 2;
+    # below, they share one, and the backtrace ends where they differ
+    mod = @eval module $(gensym())
+        import ..GPUCompiler
+        @inline check(i, n) = i == n && GPUCompiler.@gputhrow "Error" "reason"
+        function kernel(p, i)
+            check(i, 1)
+            unsafe_store!(p, i)
+            check(i, 2)
+            return
+        end
+    end
+    line = first(methods(mod.kernel)).line
+    sites(debug_level) = PTX.code_execution(mod.kernel, types; backend, exception_sites=true,
+                                            debug_level)[2].exception_sites
+    # (listing how it could continue)
+    site = only(sites(1))
+    @test [frame.func for frame in site.frames] == ["check", "multiple call sites"]
+    @test [[(frame.func, frame.line) for frame in caller] for caller in site.callers] ==
+          [[("kernel", line + 1)], [("kernel", line + 3)]]
+    @test occursin(r"\[1\] check at .*\nCalled from one of:\n  - kernel at .*:\d+\n  - kernel at .*:\d+$",
+                   sprint(GPUCompiler.show_backtrace, site))
+    @test sort([[(frame.func, frame.line) for frame in site.frames[2:end]] for site in sites(2)]) ==
+          [[("kernel", line + 1)], [("kernel", line + 3)]]
+    @test @filecheck begin
+        @check_label "exception:"
+        @check_not "phi"
+        @check "store i32 1"
+        PTX.code_llvm(mod.kernel, types; backend, exception_sites=true, kernel=true, debug_level=1)
+    end
+
+    # functions that aren't inlined have a single site, at any debug level
+    mod = @eval module $(gensym())
+        import ..GPUCompiler
+        @noinline fail() = GPUCompiler.@gputhrow "Error" "reason"
+        function kernel(p, i)
+            i == 1 && fail(); unsafe_store!(p, i, 1)
+            i == 2 && fail(); unsafe_store!(p, i, 2)
+            i == 3 && fail(); unsafe_store!(p, i, 3)
+            i == 4 && fail(); unsafe_store!(p, i, 4)
+            i == 5 && fail(); unsafe_store!(p, i, 5)
+            return
+        end
+    end
+    for debug_level in (1, 2)
+        site = only(sites(debug_level))
+        @test [frame.func for frame in site.frames] == ["fail", "multiple call sites"]
+        @test all(caller -> only(caller).func == "kernel", site.callers)
+        # only some are listed
+        @test endswith(sprint(GPUCompiler.show_backtrace, site), "\n  - ...")
+    end
+
+    # only the calls to such a function are listed. walking every path to the kernel would take
+    # exponential time here, as the last function can call the first one again
+    mod = @eval module $(gensym()) end
+    row(n) = Symbol(:row, n)
+    @eval mod import ..GPUCompiler
+    @eval mod @noinline function $(row(30))(i)
+        i < 0 && GPUCompiler.@gputhrow "Error" "reason"
+        return i > 1000 ? $(row(1))(i - 1)::Int : i
+    end
+    for n in 29:-1:1
+        @eval mod @noinline function $(row(n))(i)
+            a = $(row(n + 1))(i)::Int
+            b = $(row(n + 1))(i + 1)::Int
+            return a + b
+        end
+    end
+    @eval mod kernel(p, i) = (unsafe_store!(p, $(row(1))(i)); nothing)
+    for debug_level in (1, 2)
+        site = only(sites(debug_level))
+        @test [frame.func for frame in site.frames] == ["row30", "multiple call sites"]
+        @test [[frame.func for frame in caller] for caller in site.callers] ==
+              [["row29", "multiple call sites"], ["row29", "multiple call sites"]]
+        @test allunique(first(caller).line for caller in site.callers)
+    end
+
+    # one backtrace can also be the start of another, or be missing
+    frames = [GPUCompiler.ExceptionFrame("f$i", "file", i) for i in 1:2]
+    merged(a, b) = GPUCompiler.merge_backtraces(GPUCompiler.ExceptionSite("Error", "", a),
+                                                GPUCompiler.ExceptionSite("Error", "", b))
+    @test sprint(GPUCompiler.show_backtrace, merged(frames[1:1], frames)) ==
+          "\nStacktrace:\n [1] f1 at file:1\nCalled from one of:\n  - f2 at file:2\n  - unknown"
+    @test sprint(GPUCompiler.show_backtrace, merged(empty(frames), frames[1:1])) ==
+          "\nThrown from one of:\n  - f1 at file:1\n  - unknown"
+    @test merged(frames, frames).callers == []
+    let a = GPUCompiler.ExceptionSite("Error", "", frames[1:1]),
+        b = GPUCompiler.ExceptionSite("Error", "", frames)
+        ab = GPUCompiler.merge_backtraces(a, b)
+        @test GPUCompiler.merge_backtraces(ab, a) == GPUCompiler.merge_backtraces(ab, b) == ab
+    end
 end
 
 @testset "exception sites in a fresh session" begin
@@ -213,7 +305,8 @@ end
         end
         _, meta = PTX.code_execution(kernel, Tuple{Ptr{Int},Int};
                                      exception_sites=true, debug_level=1)
-        meta.exception_sites == [GPUCompiler.ExceptionSite("Error", "reason", [])] || exit(1)
+        site = only(meta.exception_sites)
+        (site.name, site.reason) == ("Error", "reason") || exit(1)
         """
     cmd = `$(Base.julia_cmd()) --code-coverage=none --project=$(Base.active_project()) -e $script`
     @test success(pipeline(cmd; stdout, stderr))

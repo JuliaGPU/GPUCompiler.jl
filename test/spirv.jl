@@ -500,8 +500,10 @@ end
         firsts = filter(site -> site.name == "FirstError", sites)
         @test length(sites) == debug_level + 1
         @test all(site -> site.reason == "first reason", firsts)
-        if debug_level == 2
-            @test all(site -> first(site.frames).func == "helper", firsts)
+        @test all(site -> first(site.frames).func == "helper", firsts)
+        if debug_level == 1
+            @test last(only(firsts).frames).func == "multiple call sites"
+        else
             @test sort([site.frames[2].line for site in firsts]) == [line + 1, line + 3]
         end
     end
@@ -528,7 +530,7 @@ end
         meta.exception_sites
     end
     @test length(sites) == 2
-    @test GPUCompiler.ExceptionSite("Error", "reason", []) in sites
+    @test any(site -> (site.name, site.reason) == ("Error", "reason"), sites)
 end
 
 @testset "failed runtime boxing" begin

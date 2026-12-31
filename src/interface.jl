@@ -228,8 +228,12 @@ Several keyword arguments can be used to customize the compilation process:
 - `always_inline` specifies if the Julia front-end should inline all functions into one if
    possible.
 - `opt_level`: the optimization level to use (default: 2)
-- `debug_level`: the amount of debug information to emit and the verbosity of device-side
-   exception reporting (0, 1 or 2; default: the running session's `-g` level).
+- `debug_level`: the amount of debug information to emit and the detail of device-side
+   exception reporting (default: the running session's `-g` level). At `0`, neither debug
+   information nor exception names. At `1`, line information, and exceptions with a name and
+   a backtrace, none of which makes the generated code slower. At `2`, full debug information,
+   which may disable optimizations, and separate backtraces for throw sites that share one at
+   level 1.
 - `libraries`: link the GPU runtime and `libdevice` libraries (default: true)
 - `optimize`: optimize the code (default: true)
 - `cleanup`: run cleanup passes on the code (default: true)

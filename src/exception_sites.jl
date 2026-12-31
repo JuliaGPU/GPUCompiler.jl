@@ -8,10 +8,10 @@
 # `julia.gpu.exception_site_id` intrinsic, whose operands are the exception's name and
 # reason. those are ordinary string globals, so they survive caching of the runtime
 # library's bitcode, deferred compilation and linking. `finalize_exception_sites!` then
-# numbers the sites, at debug level 2 together with a backtrace derived from the location of
-# each reporting call after inlining. lastly, `merge_exception_sites!` gives every function a
-# single reporting call that all of its throw sites branch to: on some back-ends a throw site
-# costs per call or per block with side effects, not per instruction.
+# numbers the sites, together with a backtrace derived from the location of each reporting
+# call after inlining. lastly, `merge_exception_sites!` gives every function a single reporting
+# call that all of its throw sites branch to: on some back-ends a throw site costs per call or
+# per block with side effects, not per instruction.
 
 """
     ExceptionFrame(func, file, line)
@@ -25,10 +25,18 @@ struct ExceptionFrame
 end
 
 """
-    ExceptionSite(name, reason, frames)
+    ExceptionSite(name, reason, frames, [callers])
 
 A throw site in device code, as reported to the host: the exception's `name`, the `reason`
-(possibly empty), and at debug level 2 the `frames` of the backtrace, innermost first.
+(possibly empty), and the `frames` of the backtrace, innermost first.
+
+The backtrace ends with a frame called `multiple call sites` where it could continue in
+several ways: when a function that isn't inlined is called from several places, and at debug
+level 1 also when the same exception is thrown from several places, which then share a site.
+In that case, `callers` lists the frames it could continue with instead, each possibly ending
+the same way, or only some of these continuations if there are many.
+
+Use [`show_backtrace`](@ref) to print it.
 
 Compiling a job that [`uses_exception_sites`](@ref) returns these as
 `meta.exception_sites`, indexed by the id that device code passes to the `exception_site`
@@ -38,20 +46,56 @@ struct ExceptionSite
     name::String
     reason::String
     frames::Vector{ExceptionFrame}
+    callers::Vector{Vector{ExceptionFrame}}
 end
+ExceptionSite(name, reason, frames) =
+    ExceptionSite(name, reason, frames, Vector{ExceptionFrame}[])
 
 Base.:(==)(a::ExceptionSite, b::ExceptionSite) =
-    a.name == b.name && a.reason == b.reason && a.frames == b.frames
+    a.name == b.name && a.reason == b.reason && a.frames == b.frames && a.callers == b.callers
 Base.hash(site::ExceptionSite, h::UInt) =
-    hash(site.frames, hash(site.reason, hash(site.name, h)))
+    hash(site.callers, hash(site.frames, hash(site.reason, hash(site.name, h))))
 
 function Base.show(io::IO, ::MIME"text/plain", site::ExceptionSite)
     print(io, site.name)
     isempty(site.reason) || print(io, ": ", site.reason)
-    for (i, frame) in enumerate(site.frames)
-        print(io, "\n [", i, "] ", frame.func, " at ", frame.file, ":", frame.line)
-    end
+    show_backtrace(io, site)
 end
+
+function show_frame(io::IO, frame::ExceptionFrame)
+    print(io, frame.func)
+    frame.file == "unknown" || print(io, " at ", frame.file, ":", frame.line)
+    return
+end
+
+"""
+    show_backtrace(io, site::ExceptionSite)
+
+Print the backtrace of a throw site, if it is known, starting on a new line. Back-ends use
+this to show the exceptions that kernels report.
+"""
+function show_backtrace(io::IO, site::ExceptionSite)
+    isempty(site.frames) && return
+    # `callers` continue the backtrace instead of its last frame
+    frames = isempty(site.callers) ? site.frames : site.frames[1:end-1]
+    isempty(frames) || print(io, "\nStacktrace:")
+    for (i, frame) in enumerate(frames)
+        print(io, "\n [", i, "] ")
+        show_frame(io, frame)
+    end
+    isempty(site.callers) && return
+    print(io, isempty(frames) ? "\nThrown from" : "\nCalled from",
+          length(site.callers) == 1 ? ":" : " one of:")
+    for caller in site.callers[1:min(end, MAX_CALLERS)]
+        for (i, frame) in enumerate(caller)
+            print(io, i == 1 ? "\n  - " : "\n    ")
+            show_frame(io, frame)
+        end
+    end
+    length(site.callers) > MAX_CALLERS && print(io, "\n  - ...")
+    return
+end
+@public show_backtrace
 
 
 ## naming exceptions
@@ -186,26 +230,33 @@ function read_exception_sites(mod::LLVM.Module)
     nmd = get(mod.metadata, EXCEPTION_SITES_MD, nothing)
     nmd === nothing && return ExceptionSite[]
     map(collect(nmd.operands)) do node
-        fields = String[convert(String, op::LLVM.MDString) for op in node.operands]
-        frames = ExceptionFrame[ExceptionFrame(fields[i], fields[i+1], parse(Int, fields[i+2]))
-                                for i in 3:3:length(fields)]
-        ExceptionSite(fields[1], fields[2], frames)
+        name, reason, frames, callers... = node.operands
+        ExceptionSite(convert(String, name::LLVM.MDString), convert(String, reason::LLVM.MDString),
+                      read_frames(frames), Vector{ExceptionFrame}[read_frames(c) for c in callers])
     end
+end
+
+function read_frames(node)
+    fields = String[convert(String, op::LLVM.MDString) for op in node.operands]
+    return ExceptionFrame[ExceptionFrame(fields[i], fields[i+1], parse(Int, fields[i+2]))
+                          for i in 1:3:length(fields)]
 end
 
 function write_exception_sites!(mod::LLVM.Module, sites::Vector{ExceptionSite})
     delete!(mod.metadata, EXCEPTION_SITES_MD)
     nmd = get!(mod.metadata, EXCEPTION_SITES_MD)
     for site in sites
-        fields = LLVM.Metadata[MDString(site.name), MDString(site.reason)]
-        for frame in site.frames
-            push!(fields, MDString(frame.func), MDString(frame.file),
-                  MDString(string(frame.line)))
-        end
+        fields = LLVM.Metadata[MDString(site.name), MDString(site.reason),
+                               write_frames(site.frames)]
+        append!(fields, write_frames(caller) for caller in site.callers)
         push!(nmd.operands, MDNode(fields))
     end
     return
 end
+
+write_frames(frames::Vector{ExceptionFrame}) =
+    MDNode(LLVM.Metadata[MDString(field) for frame in frames
+                                         for field in (frame.func, frame.file, string(frame.line))])
 
 # remove the table from the module, returning it
 function take_exception_sites!(mod::LLVM.Module)
@@ -222,19 +273,31 @@ end
 
 Give the throw sites in `mod` their ids. This needs to happen once `mod` is final: after
 linking, and after inlining that duplicates throw sites (which gives each copy its own
-backtrace). It can happen again, e.g. after inlining more, keeping the ids it already gave.
+backtrace, and at debug level 2 its own id). It can happen again, e.g. after linking more
+throw sites, keeping the ids it already gave.
 """
 function finalize_exception_sites!(@nospecialize(job::CompilerJob), mod::LLVM.Module)
     intr = get(mod.functions, EXCEPTION_SITE_ID, nothing)
     intr === nothing && return false
 
+    # passing every site's own id takes an instruction per site, which back-ends may execute
+    # even when nothing is thrown. below debug level 2, exceptions shouldn't cost more than
+    # detecting them, so there sites that only differ by their backtrace share an id.
+    share = job.config.debug_level < 2
+    key(site) = share ? (site.name, site.reason) : site
+
     sites = read_exception_sites(mod)
-    ids = Dict{ExceptionSite,Int32}(site => i for (i, site) in enumerate(sites))
-    function site_id(name, reason, frames)
-        get!(ids, ExceptionSite(name, reason, frames)) do
-            push!(sites, ExceptionSite(name, reason, frames))
+    ids = Dict{Any,Int32}(key(site) => i for (i, site) in enumerate(sites))
+    function site_id(name, reason, (frames, callers))
+        site = ExceptionSite(name, reason, frames, callers)
+        id = get!(ids, key(site)) do
+            push!(sites, site)
             length(sites) % Int32
         end
+        if share
+            sites[id] = merge_backtraces(sites[id], site)
+        end
+        return id
     end
 
     @dispose builder=IRBuilder() begin
@@ -244,13 +307,8 @@ function finalize_exception_sites!(@nospecialize(job::CompilerJob), mod::LLVM.Mo
             i === nothing && continue
 
             # identical sites that LLVM merged anyway share this call and its location
-            frames = if job.config.debug_level >= 2
-                ExceptionFrame[ExceptionFrame(String(frame.func), String(frame.file),
-                                              frame.line) for frame in backtrace(call)]
-            else
-                ExceptionFrame[]
-            end
-            id = resolve_site_id!(builder, call.arguments[i], intr, frames, site_id)
+            bt = exception_backtrace(call)
+            id = resolve_site_id!(builder, call.arguments[i], intr, bt, site_id)
             LLVM.operands(call)[i] = id
         end
     end
@@ -280,6 +338,58 @@ function finalize_exception_sites!(@nospecialize(job::CompilerJob), mod::LLVM.Mo
     return true
 end
 
+# the backtrace of a throw site, from the location of the call that reports it: its frames, and
+# how they could continue
+function exception_backtrace(call::LLVM.CallInst)
+    bt = StackTraces.StackFrame[]
+    f = trace!(bt, call)
+    callers = f === nothing ? StackTraces.StackTrace[] : exception_callers(f)
+    return exception_frames(bt), Vector{ExceptionFrame}[exception_frames(c) for c in callers]
+end
+
+# the backtraces of the calls to `f`, or some of them if there are more than are shown. these
+# can end at another function with several call sites: listing every path to the kernel, like
+# `caller_chains` does for errors, can take exponential time, while this happens for every
+# kernel that can throw.
+function exception_callers(f::LLVM.Function)
+    chains = StackTraces.StackTrace[]
+    # calls from the same function continue the same way
+    continuations = Dict{LLVM.Function,StackTraces.StackTrace}()
+    for use in f.uses
+        call = use.user
+        call isa LLVM.CallInst && call.debug_location !== nothing || continue
+        frames = push_frames!(StackTraces.StackFrame[], call.debug_location)
+        continuation = get!(continuations, call.parent.parent) do
+            backtrace(call)[length(frames)+1:end]
+        end
+        push!(chains, vcat(frames, continuation))
+    end
+    return normalize_chains!(chains, MAX_CALLERS + 1)
+end
+
+exception_frames(bt) =
+    ExceptionFrame[ExceptionFrame(String(frame.func), String(frame.file), frame.line)
+                   for frame in bt]
+
+# describe two sites that share an id as one, whose backtrace ends where theirs differ
+function merge_backtraces(a::ExceptionSite, b::ExceptionSite)
+    a == b && return a
+    complete(site) = isempty(site.callers) ? [site.frames] :
+                     [vcat(site.frames[1:end-1], caller) for caller in site.callers]
+    paths = union(complete(a), complete(b))
+
+    # (not all callers of a site may be listed, so its own backtrace limits what is shared)
+    limit = minimum(site -> length(site.frames) - !isempty(site.callers), (a, b))
+    n = something(findfirst(i -> !allequal(path[i] for path in paths), 1:limit), limit + 1) - 1
+
+    frames = push!(paths[1][1:n], ExceptionFrame("multiple call sites", "unknown", 0))
+    # (a backtrace can also just end there, e.g., when LLVM dropped a location)
+    callers = [length(path) > n ? path[n+1:end] : [ExceptionFrame("unknown", "unknown", 0)]
+               for path in paths]
+    sort!(unique!(callers); by=caller -> [(frame.file, frame.line, frame.func) for frame in caller])
+    return ExceptionSite(a.name, a.reason, frames, callers[1:min(end, MAX_CALLERS + 1)])
+end
+
 function depends_on_site_id(val::LLVM.Value, intr::LLVM.Function, seen=Set{LLVM.Value}())
     val in seen && return false
     push!(seen, val)
@@ -295,7 +405,7 @@ end
 
 # the id of the site(s) that `val` identifies. LLVM may have merged the blocks that call
 # the reporting function, selecting the id with a phi or select, which we then mirror.
-function resolve_site_id!(builder::IRBuilder, val::LLVM.Value, intr::LLVM.Function, frames,
+function resolve_site_id!(builder::IRBuilder, val::LLVM.Value, intr::LLVM.Function, bt,
                           site_id, resolved=Dict{LLVM.Value,LLVM.Value}())
     haskey(resolved, val) && return resolved[val]
     if val isa LLVM.ConstantInt
@@ -303,20 +413,20 @@ function resolve_site_id!(builder::IRBuilder, val::LLVM.Value, intr::LLVM.Functi
     elseif val isa LLVM.CallInst && val.called_operand == intr
         name = something(constant_string(val.arguments[1]), "exception")
         reason = something(constant_string(val.arguments[2]), "")
-        return ConstantInt(site_id(name, reason, frames))
+        return ConstantInt(site_id(name, reason, bt))
     elseif val isa LLVM.PHIInst
         position!(builder, LLVM.before(val))
         phi = phi!(builder, LLVM.Int32Type())
         resolved[val] = phi
         for (v, bb) in collect(val.incoming)
             push!(phi.incoming,
-                  (resolve_site_id!(builder, v, intr, frames, site_id, resolved), bb))
+                  (resolve_site_id!(builder, v, intr, bt, site_id, resolved), bb))
         end
         return phi
     elseif val isa LLVM.SelectInst
         cond, a, b = LLVM.operands(val)
-        a = resolve_site_id!(builder, a, intr, frames, site_id, resolved)
-        b = resolve_site_id!(builder, b, intr, frames, site_id, resolved)
+        a = resolve_site_id!(builder, a, intr, bt, site_id, resolved)
+        b = resolve_site_id!(builder, b, intr, bt, site_id, resolved)
         position!(builder, LLVM.before(val))
         sel = select!(builder, cond, a, b)
         resolved[val] = sel
