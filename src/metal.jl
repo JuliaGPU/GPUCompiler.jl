@@ -2568,12 +2568,14 @@ const VECTOR_REDUCTIONS = Dict(
 const I1_MINMAX = Dict("llvm.smax" => and!, "llvm.smin" => or!,
                        "llvm.umax" => or!,  "llvm.umin" => and!)
 
-function expand_vector_reductions!(fun::LLVM.Function)
+# expand the reductions of fixed vectors for which `select(call)` holds
+function expand_vector_reductions!(fun::LLVM.Function; select=Returns(true))
     reductions = intrinsic_table(VECTOR_REDUCTIONS)
     mod = fun.parent
     return lower_intrinsic_calls!(fun) do builder, call, intr
         op = get(reductions, intr, nothing)
         op === nothing && return nothing
+        select(call) || return nothing
         args = collect(LLVM.Value, call.arguments)
         vec = last(args)                            # `fadd`/`fmul` take a start value first
         elty = vec.value_type.element_type
@@ -2959,6 +2961,8 @@ function lower_powi!(builder::IRBuilder, call::LLVM.CallBase)
 
     # the loop halves the exponent, which doesn't work for an `i1` (where 2 wraps to 0)
     n.value_type.width < 32 && (n = sext!(builder, n, LLVM.Int32Type()))
+    # it also branches on them, so an undefined exponent would be undefined behavior
+    n = LLVM.freeze!(builder, n)
 
     mod = builder.insert_block.parent.parent
     typ, ntyp = x.value_type, n.value_type

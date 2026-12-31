@@ -53,6 +53,9 @@ the same libraries for the new calls.
 Library selection must depend only on the job configuration. Changing a library doesn't
 invalidate kernels that already use it.
 
+For targets without double precision, see [Emulating `Float64`](src/softfloat/README.md)
+for an example that also changes the types of arguments and return values.
+
 ### Testing
 
 GPUCompiler.jl's own test suite runs on GitHub Actions. In addition, Buildkite runs the test

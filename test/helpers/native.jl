@@ -15,10 +15,12 @@ struct CompilerParams <: AbstractCompilerParams
     # whether functions may get pointers to spilled arguments in global memory (see
     # `param_spill_generic_casts`), to test the other case like on SPIR-V
     spill_casts::Bool
+    softfloat::Bool
 
     CompilerParams(entry_safepoint::Bool=false, method_table=test_method_table,
-                   relocations::Symbol=:bake, spill_casts::Bool=true) =
-        new(entry_safepoint, method_table, relocations, spill_casts)
+                   relocations::Symbol=:bake, spill_casts::Bool=true,
+                   softfloat::Bool=false) =
+        new(entry_safepoint, method_table, relocations, spill_casts, softfloat)
 end
 
 module Runtime end
@@ -86,10 +88,10 @@ end
 function create_job(@nospecialize(func), @nospecialize(types);
                     entry_safepoint::Bool=false, method_table=test_method_table,
                     relocations::Symbol=:bake, jlruntime::Bool=true,
-                    spill_casts::Bool=true, kwargs...)
+                    spill_casts::Bool=true, softfloat::Bool=false, kwargs...)
     config_kwargs, kwargs = GPUToolbox.partition_kwargs(kwargs, GPUCompiler.CONFIG_KWARGS)
     target = NativeCompilerTarget(;jlruntime)
-    params = CompilerParams(entry_safepoint, method_table, relocations, spill_casts)
+    params = CompilerParams(entry_safepoint, method_table, relocations, spill_casts, softfloat)
     config = CompilerConfig(target, params; kernel=false, config_kwargs...)
     # look the function up like inference looks up what it calls, so that an overlay of the
     # function itself is compiled
