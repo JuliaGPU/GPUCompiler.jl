@@ -695,11 +695,15 @@ end
 
 function llvm_debug_info(@nospecialize(job::CompilerJob{PTXCompilerTarget}))
     # allow overriding the debug info from CUDA.jl
-    if job.config.target.debuginfo
-        invoke(llvm_debug_info, Tuple{CompilerJob}, job)
-    else
-        LLVM.DebugEmissionKind.NoDebug
-    end
+    job.config.target.debuginfo || return LLVM.DebugEmissionKind.NoDebug
+
+    # `ptxas` builds the line table from `.loc` directives, and only reads DWARF sections when
+    # generating full debug info. with line tables, LLVM would emit those sections too (which
+    # can be most of the PTX), and mark the module as `.target debug`, for which `ptxas`
+    # disables optimizations.
+    job.config.debug_level == 1 && return LLVM.DebugEmissionKind.DebugDirectivesOnly
+
+    return invoke(llvm_debug_info, Tuple{CompilerJob}, job)
 end
 
 
