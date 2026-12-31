@@ -184,3 +184,6 @@ jobs:
 
       - name: Run the executable
         run: "$RUNNER_TEMP/build/bin/trimtest"
+
+      - name: Check that unsupported programs are rejected
+        run: julia --project=test/trim/juliac test/trim/juliac/rejected.jl

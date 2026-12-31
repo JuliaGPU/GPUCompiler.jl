@@ -1,7 +1,8 @@
 # the environment that compiles the application in the parent directory
 [deps]
 JuliaC = "acedd4c2-ced6-4a15-accc-2607eb759ba2"
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
-# trimming REPL and terminal color support has not been released yet
+# the build hooks haven't been merged yet
 [sources]
-JuliaC = {url = "https://github.com/JuliaLang/JuliaC.jl", rev = "main"}
+JuliaC = {url = "https://github.com/maleadt/JuliaC.jl", rev = "tb/trim-finalize"}
