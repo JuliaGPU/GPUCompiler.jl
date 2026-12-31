@@ -119,8 +119,8 @@ end
 const IRError = Tuple{String, StackTraces.StackTrace, Any} # kind, bt, meta
 
 # for errors whose backtrace ends at a function with several call sites, the paths of calls
-# into that function (see `record_callers!`)
-const IRCallers = Dict{IRError,Vector{StackTraces.StackTrace}}
+# into that function, and whether the search for them was completed (see `record_callers!`)
+const IRCallers = Dict{IRError,Tuple{Vector{StackTraces.StackTrace},Bool}}
 
 struct InvalidIRError <: Exception
     job::CompilerJob
@@ -143,13 +143,15 @@ function record_callers!(callers::IRCallers, error::IRError, inst::LLVM.Instruct
     f = trace!(StackTraces.StackFrame[], inst)
     f === nothing && return callers
     # one more than is shown, to tell whether there are more
-    chains = caller_chains(f, MAX_CALLERS + 1)
+    chains, complete = caller_chains(f, MAX_CALLERS + 1)
     isempty(chains) && return callers
     # identical errors raised for different instructions are reported once
     if haskey(callers, error)
-        chains = normalize_chains!(vcat(callers[error], chains), MAX_CALLERS + 1)
+        other_chains, other_complete = callers[error]
+        chains = normalize_chains!(vcat(other_chains, chains), MAX_CALLERS + 1)
+        complete &= other_complete
     end
-    callers[error] = chains
+    callers[error] = (chains, complete)
     return callers
 end
 
@@ -197,10 +199,11 @@ function show_reason(io::IO, err::InvalidIRError, error::IRError)
             print(io, "\nJulia code (one of): ", join(code, "; "))
         end
     end
-    chains = get(err.callers, error, nothing)
-    if chains === nothing
+    callers = get(err.callers, error, nothing)
+    if callers === nothing
         Base.show_backtrace(io, bt)
     else
+        chains, complete = callers
         marker = Symbol("multiple call sites")
         Base.show_backtrace(io, filter(frame -> frame.func !== marker, bt))
         # each path continues the backtrace above (unnumbered, as Base's numbering of
@@ -213,7 +216,11 @@ function show_reason(io::IO, err::InvalidIRError, error::IRError)
                       Base.contractuser(String(frame.file)), ":", frame.line)
             end
         end
-        length(chains) > MAX_CALLERS && print(io, "\nor elsewhere")
+        if length(chains) > MAX_CALLERS
+            print(io, "\nor elsewhere")
+        elseif !complete
+            print(io, "\nor possibly elsewhere")
+        end
     end
 end
 
