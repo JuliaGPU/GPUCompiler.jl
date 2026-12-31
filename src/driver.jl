@@ -20,8 +20,8 @@ export JuliaContext
 # this helper to a regular `Context()` call.
 #
 # This is always a context of Julia's LLVM, even if another library is active, because Julia's
-# code generator emits into it. With the `llvmgpu` toolchain, the do-block form also activates
-# a context of libLLVMGPU, for the modules that move there.
+# code generator emits into it. The do-block form also owns the context of libLLVMGPU that
+# modules move to with the `llvmgpu` toolchain, which is created when needed.
 function JuliaContext(; opaque_pointers=nothing)
     # XXX: remove
     ThreadSafeContext(; opaque_pointers, library=julia_library)
@@ -34,11 +34,7 @@ function JuliaContext(f; kwargs...)
         #      rework this once we depend on Julia 1.9 or later.
         ctx = context(ts_ctx)
         context!(ctx) do
-            TOOLCHAIN === :llvmgpu || return f(ctx)
-            # this activates the context, but Julia's LLVM remains the current library
-            @dispose gpu_ctx=Context(; library=llvmgpu_library()) begin
-                f(ctx)
-            end
+            with_llvmgpu_context(() -> f(ctx))
         end
     end
 end

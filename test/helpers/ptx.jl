@@ -70,7 +70,7 @@ GPUCompiler.runtime_module(::PTXCompilerJob) = PTXTestRuntime
 
 function create_job(@nospecialize(func), @nospecialize(types);
                     backend=:nvptx, cap=default_cap(backend), ptx=v"6.0",
-                    feature_set=:baseline,
+                    feature_set=:baseline, toolchain=:julia,
                     minthreads=nothing, maxthreads=nothing,
                     blocks_per_sm=nothing, maxregs=nothing,
                     fastmath=false, fma_contraction=true, system_atomics=true,
@@ -80,7 +80,7 @@ function create_job(@nospecialize(func), @nospecialize(types);
                     exception_sites::Bool=false, opaque_strings::Bool=false, kwargs...)
     config_kwargs, kwargs = GPUToolbox.partition_kwargs(kwargs, GPUCompiler.CONFIG_KWARGS)
     source = methodinstance(typeof(func), Base.to_tuple_type(types), Base.get_world_counter())
-    target = PTXCompilerTarget(; cap, ptx, feature_set, backend,
+    target = PTXCompilerTarget(; cap, ptx, feature_set, toolchain, backend,
                                  minthreads, maxthreads, blocks_per_sm, maxregs,
                                  fastmath, fma_contraction, system_atomics, unsafe_fp_atomics,
                                  # `debuginfo` is the reflection keyword (`code_llvm`)

@@ -23,7 +23,7 @@ jobs:
         os: [ubuntu-24.04, ubuntu-24.04-arm, macOS-15, windows-2025]
         llvm_args: ['']
         coverage: ['true']
-        toolchain: ['julia']
+        toolchain: ['']
         # GitHub's hosted macOS runners are scarce: jobs queue for hours, and some are
         # never picked up. Pull requests only test the newest release on macOS, other
         # events test every version. Little of what they test is specific to macOS, and
@@ -93,7 +93,9 @@ jobs:
         run: |
           for dir in . test; do
             echo -e '[CUDA_Compiler_jll]\nversion = "13.5"' >$dir/LocalPreferences.toml
-            echo -e '[GPUCompiler]\ntoolchain = "${{ matrix.toolchain || 'julia' }}"' >>$dir/LocalPreferences.toml
+            if [[ -n "${{ matrix.toolchain }}" ]]; then
+              echo -e '[GPUCompiler]\ntoolchain = "${{ matrix.toolchain }}"' >>$dir/LocalPreferences.toml
+            fi
           done
 
       - name: Run tests
@@ -103,7 +105,7 @@ jobs:
         env:
           JULIA_LLVM_ARGS: ${{ matrix.llvm_args }}
           # makes the tests check that the preference applied
-          GPUCOMPILER_TEST_TOOLCHAIN: ${{ matrix.toolchain || 'julia' }}
+          GPUCOMPILER_TEST_TOOLCHAIN: ${{ matrix.toolchain }}
 
       - name: Process coverage
         # CoverageTools 1.4.1 uses a PkgLoadSpec field renamed in Julia 1.14.

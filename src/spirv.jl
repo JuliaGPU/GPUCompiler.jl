@@ -76,10 +76,14 @@ Base.@kwdef struct SPIRVCompilerTarget <: AbstractCompilerTarget
     # without optimization.
     supports_generic_pointers::Bool = false
 
+    # the LLVM toolchain that optimizes the code and generates machine code, `:julia` or
+    # `:llvmgpu` (see src/toolchain.jl). the user's `toolchain` preference overrides this.
+    toolchain::Symbol = :julia
+
     # the code generator: LLVM's SPIR-V back-end (`:llvm`; SPIRV_LLVM_Backend_jll or libLLVMGPU
     # depending on the toolchain) or the Khronos translator (`:khronos`)
-    backend::Symbol = TOOLCHAIN === :llvmgpu || isavailable(SPIRV_LLVM_Backend_jll) ?
-                      :llvm : :khronos
+    backend::Symbol = select_toolchain(toolchain) === :llvmgpu ||
+                      isavailable(SPIRV_LLVM_Backend_jll) ? :llvm : :khronos
 
     # the driver that will consume the SPIR-V, used to work around its bugs. `:generic` if
     # unknown, `:intel` for Intel's GPU driver (NEO, with IGC), `:pocl`, `:nvidia`, ...
@@ -103,7 +107,7 @@ function llvm_triple(target::SPIRVCompilerTarget)
     end
 end
 
-llvm_library(::SPIRVCompilerTarget) = toolchain_library()
+llvm_library(target::SPIRVCompilerTarget) = toolchain_library(target.toolchain)
 
 # only libLLVMGPU has the SPIR-V target, and the `spir` triples that the Khronos translator
 # takes don't have a target machine at all.
@@ -131,7 +135,7 @@ end
 function backend_llvm_version(target::SPIRVCompilerTarget)
     target.backend === :khronos && return nothing
     # (without the back-end, `mcgen` reports a clearer error)
-    if TOOLCHAIN === :julia &&
+    if select_toolchain(target.toolchain) === :julia &&
        isavailable(SPIRV_LLVM_Backend_jll) && Base.invokelatest(SPIRV_LLVM_Backend_jll.is_available)
         return llvm_version(ExternalBackend(SPIRV_LLVM_Backend_jll.libspirv, "SPIRV"))
     end

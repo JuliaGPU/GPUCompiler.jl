@@ -12,26 +12,31 @@ Base.@kwdef struct GCNCompilerTarget <: AbstractCompilerTarget
     dev_isa::String
     features::String=""
 
+    # the LLVM toolchain that optimizes the code and generates machine code, `:julia` or
+    # `:llvmgpu` (see src/toolchain.jl). the user's `toolchain` preference overrides this.
+    toolchain::Symbol = :julia
+
     # the LLVM that generates code: Julia's (`:inprocess`), or another one (`:external`), i.e.
     # AMDGPU_LLVM_Backend_jll or libLLVMGPU depending on the toolchain
-    backend::Symbol = TOOLCHAIN === :llvmgpu || isavailable(AMDGPU_LLVM_Backend_jll) ?
-                      :external : :inprocess
+    backend::Symbol = select_toolchain(toolchain) === :llvmgpu ||
+                      isavailable(AMDGPU_LLVM_Backend_jll) ? :external : :inprocess
 
     # optional launch bounds (scalar or per-dimension; flattened to their product)
     minthreads::Union{Nothing,Int,NTuple{<:Any,Int}} = nothing
     maxthreads::Union{Nothing,Int,NTuple{<:Any,Int}} = nothing
 
-    function GCNCompilerTarget(dev_isa, features, backend, minthreads, maxthreads)
-        if TOOLCHAIN === :llvmgpu && backend !== :external
+    function GCNCompilerTarget(dev_isa, features, toolchain, backend, minthreads, maxthreads)
+        if select_toolchain(toolchain) === :llvmgpu && backend !== :external
             error("The llvmgpu toolchain only supports `backend=:external` for GCN code, not $(repr(backend)).")
         end
-        new(dev_isa, features, backend, minthreads, maxthreads)
+        new(dev_isa, features, toolchain, backend, minthreads, maxthreads)
     end
 end
 
 function Base.hash(target::GCNCompilerTarget, h::UInt)
     h = hash(target.dev_isa, h)
     h = hash(target.features, h)
+    h = hash(target.toolchain, h)
     h = hash(target.backend, h)
     h = hash(target.minthreads, h)
     h = hash(target.maxthreads, h)
@@ -43,7 +48,7 @@ llvm_triple(::GCNCompilerTarget) = "amdgcn-amd-amdhsa"
 
 source_code(target::GCNCompilerTarget) = "gcn"
 
-llvm_library(::GCNCompilerTarget) = toolchain_library()
+llvm_library(target::GCNCompilerTarget) = toolchain_library(target.toolchain)
 
 function llvm_machine(target::GCNCompilerTarget)
     is_llvmgpu() && return llvmgpu_machine(target)
@@ -342,7 +347,7 @@ end
 
 function backend_llvm_version(target::GCNCompilerTarget)
     # (without the back-end, `mcgen` reports a clearer error)
-    if TOOLCHAIN === :julia && target.backend === :external &&
+    if select_toolchain(target.toolchain) === :julia && target.backend === :external &&
        isavailable(AMDGPU_LLVM_Backend_jll) && Base.invokelatest(AMDGPU_LLVM_Backend_jll.is_available)
         return llvm_version(ExternalBackend(AMDGPU_LLVM_Backend_jll.libamdgpu, "AMDGPU"))
     end

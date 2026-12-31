@@ -1,7 +1,9 @@
-# the toolchain selected by GPUCompiler's `toolchain` preference (see src/toolchain.jl)
+# the toolchain selected by GPUCompiler's `toolchain` preference, or by the back-end if that
+# isn't set (see src/toolchain.jl)
 
 if haskey(ENV, "GPUCOMPILER_TEST_TOOLCHAIN")
-    @test GPUCompiler.TOOLCHAIN === Symbol(ENV["GPUCOMPILER_TEST_TOOLCHAIN"])
+    toolchain = ENV["GPUCOMPILER_TEST_TOOLCHAIN"]
+    @test GPUCompiler.toolchain_preference === (isempty(toolchain) ? nothing : Symbol(toolchain))
 end
 
 kernel(p::Core.LLVMPtr{Float32,1}, x::Float32) =
@@ -124,6 +126,95 @@ end
     end
 end
 
+@testset "selection" begin
+    targets(toolchain) = (PTXCompilerTarget(; cap=v"7.0", toolchain),
+                          GCNCompilerTarget(; dev_isa="gfx900", toolchain),
+                          SPIRVCompilerTarget(; toolchain),
+                          MetalCompilerTarget(; macos=v"13", air=v"2.5", metal=v"3", toolchain))
+    preference = GPUCompiler.toolchain_preference
+    for toolchain in (:julia, :llvmgpu)
+        # without a preference, back-ends choose
+        expected = something(preference,
+                             GPUCompiler.llvmgpu_supported ? toolchain : :julia)
+        lib = expected === :llvmgpu ? :gpu : :julia
+        @test GPUCompiler.toolchain_library(toolchain).name === lib
+        for target in targets(toolchain)
+            @test GPUCompiler.llvm_library(target).name === lib
+        end
+        # (the default code generator is one the toolchain has)
+        if expected === :llvmgpu
+            @test GCNCompilerTarget(; dev_isa="gfx900", toolchain).backend === :external
+            @test SPIRVCompilerTarget(; toolchain).backend === :llvm
+        end
+    end
+    @test_throws "Unknown toolchain :foo" GPUCompiler.toolchain_library(:foo)
+
+    # code of different toolchains isn't interchangeable
+    for (a, b) in zip(targets(:julia), targets(:llvmgpu))
+        @test a != b && hash(a) != hash(b)
+    end
+end
+
+# one process can use both toolchains, when back-ends choose different ones
+if GPUCompiler.toolchain_preference === nothing && GPUCompiler.llvmgpu_supported
+@testset "mixed toolchains" begin
+    julia_job, _ = GCN.create_job(kernel, tt; kernel=true)
+    gpu_job, _ = PTX.create_job(kernel, tt; kernel=true, toolchain=:llvmgpu)
+    lib = GPUCompiler.toolchain_library(:llvmgpu)
+    active_context() = LLVM.library!(() -> context(; throw_error=false), lib)
+    @test ir_library(julia_job) === :julia
+    @test ir_library(gpu_job) === :gpu
+
+    JuliaContext() do ctx
+        ir1, _ = GPUCompiler.compile(:llvm, julia_job)
+        @test ir1.library.name === :julia
+        @test context(ir1) == ctx
+
+        # the first job that needs it creates the block's context, which later jobs reuse
+        ir2, _ = GPUCompiler.compile(:llvm, gpu_job)
+        @test ir2.library.name === :gpu
+        @test context() == ctx
+        @test active_context() === nothing
+        ir3, _ = GPUCompiler.compile(:llvm, gpu_job)
+        @test context(ir3) == context(ir2)
+
+        # inner blocks have their own
+        JuliaContext() do _
+            ir4, _ = GPUCompiler.compile(:llvm, gpu_job)
+            @test context(ir4) != context(ir2)
+            dispose(ir4)
+        end
+
+        ir5, _ = GPUCompiler.compile(:llvm, julia_job)
+        @test ir5.library.name === :julia
+        foreach(dispose, (ir1, ir2, ir3, ir5))
+    end
+    @test active_context() === nothing
+
+    # the first job can be compiled while another context of the library is active
+    JuliaContext() do ctx
+        Context(; library=lib) do other
+            ir = context!(() -> first(GPUCompiler.compile(:llvm, gpu_job)), ctx)
+            @test context(ir) != other
+            @test active_context() == other
+            dispose(ir)
+        end
+    end
+
+    # exceptions pass through, and don't leave the context behind
+    @test_throws "boom" JuliaContext() do ctx
+        GPUCompiler.compile(:llvm, gpu_job)
+        error("boom")
+    end
+    @test active_context() === nothing
+
+    asm = sprint(io -> PTX.code_native(io, kernel, tt; kernel=true, toolchain=:llvmgpu))
+    @test occursin(".visible .entry", asm)
+    ir = sprint(io -> PTX.code_llvm(io, kernel, tt; kernel=true, toolchain=:llvmgpu))
+    @test occursin("define ptx_kernel void", ir)
+end
+end
+
 if llvmgpu
 
 @testset "defaults" begin
@@ -167,7 +258,7 @@ end
     # that context is owned by the `JuliaContext` block, of the task that runs it
     ThreadSafeContext() do ts_ctx
         context!(context(ts_ctx)) do
-            @test_throws "No active context of libLLVMGPU" GPUCompiler.compile(:llvm, job)
+            @test_throws "No context of libLLVMGPU" GPUCompiler.compile(:llvm, job)
         end
     end
     JuliaContext() do ctx
@@ -181,7 +272,7 @@ end
                 end
             end
         end)
-        @test occursin("No active context of libLLVMGPU", msg)
+        @test occursin("No context of libLLVMGPU", msg)
     end
 
     # the move keeps Julia's non-integral address spaces, which optimization relies on

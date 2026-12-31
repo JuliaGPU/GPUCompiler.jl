@@ -6,13 +6,33 @@
 # top-level GPU job moves to libLLVMGPU, a newer LLVM with GPU back-ends from LLVMGPU_jll,
 # which runs the rest of the pipeline: optimization, `finish_ir!`, validation, and code
 # generation unless libNVVM, the Khronos SPIR-V translator or Metal does that.
+#
+# Back-ends choose a toolchain through the `toolchain` field of their target, so one process
+# can use both. The `toolchain` preference is the user's choice, and overrides all of them.
 
 import JuliaIR
 import LLVMGPU_jll
 
-const TOOLCHAIN = Symbol(@load_preference("toolchain", "julia"))
-TOOLCHAIN in (:julia, :llvmgpu) ||
-    error("Invalid toolchain preference $(repr(String(TOOLCHAIN))); expected \"julia\" or \"llvmgpu\"")
+const TOOLCHAINS = (:julia, :llvmgpu)
+
+const toolchain_preference = let str = @load_preference("toolchain", nothing)
+    str === nothing || Symbol(str) in TOOLCHAINS ||
+        error("Invalid toolchain preference $(repr(str)); expected \"julia\" or \"llvmgpu\"")
+    str === nothing ? nothing : Symbol(str)
+end
+
+# Julia's GC lowering crashes on JuliaIR's code on these versions (JuliaLang/julia#62899), so
+# only use `llvmgpu` there when the user asks for it.
+const llvmgpu_supported =
+    !(Sys.islinux() && Sys.ARCH === :aarch64 && v"1.12-" <= VERSION < v"1.13.5")
+
+# the toolchain to use when a back-end requests `toolchain`
+function select_toolchain(toolchain::Symbol)
+    toolchain in TOOLCHAINS ||
+        throw(ArgumentError("Unknown toolchain $(repr(toolchain)); expected :julia or :llvmgpu"))
+    toolchain_preference === nothing || return toolchain_preference
+    return llvmgpu_supported ? toolchain : :julia
+end
 
 
 # Julia's LLVM. looking it up by name takes a lock, see below.
@@ -60,7 +80,7 @@ end
 
 # whether `lib` is libLLVMGPU
 is_llvmgpu(lib::LLVM.Library=LLVM.library()) =
-    TOOLCHAIN === :llvmgpu && lib === @atomic :acquire llvmgpu_state.library
+    lib === @atomic :acquire llvmgpu_state.library
 
 # whether `job` moves to libLLVMGPU. nested jobs don't, but are linked into one that does.
 uses_llvmgpu(@nospecialize(job::CompilerJob)) =
@@ -69,13 +89,38 @@ uses_llvmgpu(@nospecialize(job::CompilerJob)) =
 
 ## moving modules
 
-# Move `ir` to libLLVMGPU, disposing of the original. As with Julia's LLVM, the new module
-# lives in the context of that library that the task activated last, which normally belongs to
-# the enclosing `JuliaContext` block.
-function move_to_llvmgpu!(ir::LLVM.Module)
-    ctx = LLVM.library!(() -> context(; throw_error=false), llvmgpu_library())
+# Run `f`, disposing of the context of libLLVMGPU that `llvmgpu_context` created for it. Only
+# some jobs move to libLLVMGPU, which isn't known before compiling them.
+function with_llvmgpu_context(f)
+    ctx = Ref{Union{Nothing,Context}}(nothing)
+    try
+        task_local_storage(f, :GPUCompiler_llvmgpu_context, ctx)
+    finally
+        if ctx[] !== nothing
+            LLVM.activate(ctx[])
+            dispose(ctx[])
+        end
+    end
+end
+
+# The context of libLLVMGPU that belongs to the innermost `JuliaContext` block of this task.
+function llvmgpu_context()
+    ctx = get(task_local_storage(), :GPUCompiler_llvmgpu_context,
+              nothing)::Union{Nothing,Base.RefValue{Union{Nothing,Context}}}
     ctx === nothing &&
-        error("No active context of libLLVMGPU; compile inside a `JuliaContext() do ... end` block, which owns the resulting IR")
+        error("No context of libLLVMGPU; compile inside a `JuliaContext() do ... end` block, which owns the resulting IR")
+    if ctx[] === nothing
+        ctx[] = Context(; library=llvmgpu_library())
+        # contexts have to be deactivated in reverse order, but this one can outlive others
+        # that the caller has activated, so only activate it when needed
+        LLVM.deactivate(ctx[])
+    end
+    return ctx[]::Context
+end
+
+# Move `ir` to the context of libLLVMGPU, disposing of the original.
+function move_to_llvmgpu!(ir::LLVM.Module)
+    ctx = llvmgpu_context()
 
     # LLVM reads the bitcode of older versions. the module keeps its datalayout: optimization
     # relies on Julia's non-integral address spaces until `RemoveNIPass`, and the layout of
@@ -88,7 +133,7 @@ end
 
 # call `f(args...)` in the context of `ir`, which can belong to libLLVMGPU
 in_context(f, ir::LLVM.Module, args...) =
-    TOOLCHAIN === :llvmgpu ? context!(() -> f(args...), context(ir)) : f(args...)
+    is_llvmgpu(ir.library) ? context!(() -> f(args...), context(ir)) : f(args...)
 
 
 ## code generation
