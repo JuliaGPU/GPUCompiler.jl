@@ -186,7 +186,7 @@ function compile_unhooked(output::Symbol, @nospecialize(job::CompilerJob);
     else
         error("Unknown assembly format $output")
     end
-    asm, asm_meta = emit_asm(job, ir, ir_meta.relocations, format)
+    asm, asm_meta = emit_asm(job, ir, ir_meta.relocations::Relocations, format)
 
     if output == :asm || output == :obj
         return asm, (; asm_meta..., ir_meta..., ir)
@@ -665,7 +665,7 @@ end
                 (@tracepoint "move to libLLVMGPU" move_to_llvmgpu!(ir)) : ir
     return in_context(finish_llvm!, linked_ir, job, linked_ir, entry_fn, entrypoints, compiled,
                       relocations, has_deferred_jobs, kernel_worlds, resolve_early,
-                      param_spill)
+                      param_spill)::Tuple{LLVM.Module, NamedTuple}
 end
 
 # optimize the linked IR, finalize it for the target, validate it and collect relocations
