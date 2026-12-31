@@ -67,6 +67,8 @@ function lower_external_calls!(mod::LLVM.Module, compiled)
             end
             inline_request!(f)
         end
+        # the library's code can contain barriers and other convergent operations
+        push!(mod.functions[name].function_attributes, EnumAttribute("convergent"))
     end
     return
 end

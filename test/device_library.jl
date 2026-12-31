@@ -46,6 +46,16 @@ library_exp(value::Float32) = value * 2f0 + 3f0
         ret i32 %ftz
     }""", "entry")), Int32, Tuple{}))
 fma_exp(value::Float32) = fma(value, 2f0, 3f0)
+@noinline function synchronize(value::Float32)
+    Base.llvmcall(("""
+        define void @entry() alwaysinline {
+            call void asm sideeffect "barrier.sync 0;", ""() convergent
+            ret void
+        }""", "entry"), Nothing, Tuple{})
+    return value
+end
+barrier_exp(value::Float32) =
+    value > 0f0 ? synchronize(value) + 1f0 : synchronize(value) * 2f0
 mutable struct Box
     value::Float32
 end
@@ -124,6 +134,16 @@ function ir(func, types=(Int32,); kwargs...)
         finally
             LLVM.dispose(mod)
         end
+    end
+end
+
+# whether there's a `convergent` function in `ir` that calls `callee`
+is_convergent_caller(ir, callee) = JuliaContext() do ctx
+    mod = parse(LLVM.Module, ir)
+    any(mod.functions) do f
+        haskey(f.function_attributes, :convergent) &&
+            any(inst isa LLVM.CallInst && occursin(callee, string(inst))
+                for bb in f.blocks for inst in bb.instructions)
     end
 end
 
@@ -235,6 +255,19 @@ end
     text = LibraryFixtures.ir(LibraryFixtures.caller; libs=(aliased,))
     @test occursin("mul i32 %value, 53", text)
     @test !occursin("declare", text)
+
+    # Convergent operations in a library affect its callers, also through an alias.
+    barrier = GPUCompiler.BitcodeLibrary(:barrier, bitcode("""
+        define i32 @implementation(i32 %value) {
+            call void asm sideeffect "barrier.sync 0;", ""() convergent
+            ret i32 %value
+        }
+        @test_export = alias i32 (i32), i32 (i32)* @implementation"""))
+    text = LibraryFixtures.ir(LibraryFixtures.caller; libs=(barrier,), optimize=false)
+    @test LibraryFixtures.is_convergent_caller(text, "@implementation")
+    text = LibraryFixtures.ir(LibraryFixtures.caller; libs=(aliased,), optimize=false)
+    @test !LibraryFixtures.is_convergent_caller(text, "@implementation")
+
     mismatch = GPUCompiler.BitcodeLibrary(:mismatch, bitcode("""
         define float @implementation(float %value) { ret float %value }
         @test_export = alias float (float), float (float)* @implementation"""))
@@ -348,6 +381,12 @@ end
     @test !occursin("declare float @test_exp", text)
     @test !occursin("unreachable", text)
     @test count("call fastcc float @test_exp", text) == 2
+
+    # Convergent operations in a late import affect its optimization and its callers.
+    text = LibraryFixtures.ir(LibraryFixtures.exp_caller, (Float32,);
+                              libs=(exp_library(LibraryFixtures.barrier_exp),))
+    @test count(r"call .*synchronize", text) == 2
+    @test LibraryFixtures.is_convergent_caller(text, "@test_exp")
 
     # An allocation in a late import still goes through GC lowering.
     library = exp_library(LibraryFixtures.allocating_exp)
