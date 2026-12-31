@@ -1,3 +1,7 @@
+"""
+Reusable compiler infrastructure for Julia GPU back-ends. See the README for an overview of the
+interface.
+"""
 module GPUCompiler
 
 using LLVM, LLVM.IR, LLVM.Build, LLVM.Passes, LLVM.ORC

@@ -46,6 +46,13 @@ LLVM.can_have_non_undef_global_initializer_in_address_space(::MetalTTI, as::Unsi
 
 export MetalCompilerTarget
 
+"""
+MetalCompilerTarget(; macos::VersionNumber, air::VersionNumber, metal::VersionNumber,
+                        kwargs...)
+
+A target for Apple GPUs, for the given versions of macOS, AIR and the Metal Shading Language.
+See the definition for the other options.
+"""
 Base.@kwdef struct MetalCompilerTarget <: AbstractCompilerTarget
     # version numbers
     macos::VersionNumber
@@ -1566,9 +1573,17 @@ end
 #
 # global constant objects need to reside in address space 2, so we clone each function
 # that uses global objects and rewrite the globals used by it
-# packages can override this for target-specific globals that must stay in AS0.
+
+"""
+    metal_global_constant_addrspace(job::CompilerJob{MetalCompilerTarget},
+                                    gv::LLVM.GlobalVariable)::Int
+
+The address space to put the constant global `gv` in. This is the constant address space, 2, by
+default. Back-ends can return 0 for globals that have to stay where they are.
+"""
 metal_global_constant_addrspace(@nospecialize(job::CompilerJob{MetalCompilerTarget}),
                                 @nospecialize(gv::LLVM.GlobalVariable)) = 2
+@public metal_global_constant_addrspace
 
 function add_global_address_spaces!(@nospecialize(job::CompilerJob), mod::LLVM.Module,
                                     entry::LLVM.Function)

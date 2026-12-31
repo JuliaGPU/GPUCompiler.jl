@@ -4,6 +4,12 @@
 
 export BPFCompilerTarget
 
+"""
+BPFCompilerTarget(; function_pointers=1:1000)
+
+A target for the BPF virtual machine of the Linux kernel. `function_pointers` are the numbers
+of the helper functions that code can call.
+"""
 Base.@kwdef struct BPFCompilerTarget <: AbstractCompilerTarget
     function_pointers::UnitRange{Int}=1:1000 # set of valid function "pointers"
 end

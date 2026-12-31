@@ -116,12 +116,25 @@ end
 
 ## IR validation
 
+"""
+    IRError
+
+A reason why code is not supported on the device, see [`validate_ir`](@ref): a tuple with a
+description of the kind of error, its backtrace, and additional information or `nothing`.
+"""
 const IRError = Tuple{String, StackTraces.StackTrace, Any} # kind, bt, meta
+@public IRError
 
 # for errors whose backtrace ends at a function with several call sites, the paths of calls
 # into that function (see `record_callers!`)
 const IRCallers = Dict{IRError,Vector{StackTraces.StackTrace}}
 
+"""
+InvalidIRError
+
+Thrown when the generated code is not supported on the device. The `errors` field is a vector
+of [`IRError`](@ref)s.
+"""
 struct InvalidIRError <: Exception
     job::CompilerJob
     errors::Vector{IRError}
@@ -137,8 +150,13 @@ InvalidIRError(job::CompilerJob, errors, explanations) =
 # how many paths into a function with several call sites to show
 const MAX_CALLERS = 4
 
-# Record the calls through which `error`, raised for `inst`, can be reached, if its backtrace
-# ends at a function with several call sites. Only possible while the module is alive.
+"""
+    record_callers!(callers, error::IRError, inst::LLVM.Instruction)
+
+Record the calls through which `error`, raised for `inst`, can be reached, if its backtrace ends
+at a function with several call sites. `callers` is the last argument of
+[`validate_ir`](@ref).
+"""
 function record_callers!(callers::IRCallers, error::IRError, inst::LLVM.Instruction)
     f = trace!(StackTraces.StackFrame[], inst)
     f === nothing && return callers
@@ -152,6 +170,7 @@ function record_callers!(callers::IRCallers, error::IRError, inst::LLVM.Instruct
     callers[error] = chains
     return callers
 end
+@public record_callers!
 
 const RUNTIME_FUNCTION = "call to the Julia runtime"
 const UNKNOWN_FUNCTION = "call to an unknown function"

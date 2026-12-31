@@ -458,7 +458,12 @@ function mark_kernel!(f::LLVM.Function)
     return f
 end
 
-# iterate over all kernels in the module
+"""
+    kernels(mod::LLVM.Module)::Vector{LLVM.Function}
+
+The entry points of the kernels in a module, which can be several, e.g., if a kernel launches
+others.
+"""
 function kernels(mod::LLVM.Module)
     vals = LLVM.Function[]
     if haskey(mod.metadata, "julia.kernel")
@@ -469,6 +474,7 @@ function kernels(mod::LLVM.Module)
     end
     return vals
 end
+@public kernels
 
 @static if VERSION < v"1.13.0-DEV.623"
     import Libdl
@@ -581,7 +587,12 @@ end
 declare!(mod::LLVM.Module, name::String, ft::LLVM.FunctionType) =
     declare!(() -> LLVM.Function(mod, name, ft), mod, name, ft)
 
-# Infer the declaration from the argument types and the requested return type.
+"""
+    call_declared!(builder::IRBuilder, name::String, T_ret::LLVMType, args::Vector{<:LLVM.Value})
+
+Call the function `name`, declaring it if the module does not have it yet. The type of the
+function follows from the types of the arguments and the return type.
+"""
 function call_declared!(builder::IRBuilder, name::String, T_ret::LLVMType,
                         args::Vector{<:LLVM.Value})
     mod = builder.insert_block.parent.parent
@@ -629,10 +640,14 @@ function call_location(inst::LLVM.Instruction)
     return subprogram === nothing ? nothing : DILocation(0, 0, subprogram)
 end
 
-# Call `lower(builder, call, intrinsic)` with the builder positioned before each call.
-# Return a replacement value, `:erase` to delete the call, or `nothing` to leave it alone.
-# We collect calls up front, so `lower` may insert instructions but must leave the other
-# calls in place.
+"""
+    lower_intrinsic_calls!(lower, fun::LLVM.Function)::Bool
+
+Call `lower(builder, call, intrinsic)` for each call to an LLVM intrinsic in `fun`, with the
+builder positioned before the call. It should return a value to replace the call with, `:erase`
+to delete the call, or `nothing` to leave it alone. `lower` can insert instructions, but must
+leave the other calls in place. Returns whether any call was replaced or deleted.
+"""
 function lower_intrinsic_calls!(lower, fun::LLVM.Function)
     calls = LLVM.CallBase[]
     for bb in fun.blocks, inst in bb.instructions

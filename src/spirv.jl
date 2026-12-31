@@ -33,6 +33,13 @@ export SPIRVCompilerTarget, SPIRVAtomics
 # Which synchronization scopes and memory orderings the device supports is not conveyed
 # either: front-ends must only use those their device supports (e.g., OpenCL 3.0 makes the
 # device scope optional, and the system scope needs fine-grained SVM atomics).
+"""
+    SPIRVAtomics(; kwargs...)
+
+The atomic operations that a [`SPIRVCompilerTarget`](@ref) supports. Where possible, others are
+implemented differently, e.g. with compare-and-exchange loops. See the definition for the
+options.
+"""
 Base.@kwdef struct SPIRVAtomics
     # 64-bit integer atomics (cl_khr_int64_base_atomics and cl_khr_int64_extended_atomics).
     # enabled by default, as GPUCompiler emitted them without checking before.
@@ -49,6 +56,13 @@ Base.@kwdef struct SPIRVAtomics
     fadd_f64_local::Bool = false
 end
 
+"""
+SPIRVCompilerTarget(; version=nothing, extensions="", atomics=SPIRVAtomics(), kwargs...)
+
+A target for SPIR-V, as used by OpenCL and Level Zero, for the given version of SPIR-V and
+with the given extensions, e.g. `"+SPV_EXT_shader_atomic_float_add"`. See the definition for
+the other options.
+"""
 Base.@kwdef struct SPIRVCompilerTarget <: AbstractCompilerTarget
     version::Union{Nothing,VersionNumber} = nothing
     # SPIR-V extensions, as the comma-separated specifier string passed verbatim to the

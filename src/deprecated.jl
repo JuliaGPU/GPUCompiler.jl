@@ -362,10 +362,12 @@ export split_kwargs, assign_args!
 # support splatted keyword arguments. Released back-ends still use these, so they don't
 # warn, and keep working until the next breaking release.
 
-# split keyword arguments expressions into groups. returns vectors of keyword argument
-# values, one more than the number of groups (unmatched keywords in the last vector).
-# intended for use in macros; the resulting groups can be used in expressions.
-# can be used at run time, but not in performance critical code.
+"""
+    split_kwargs(kwargs, kw_groups...)
+
+Split keyword argument expressions into groups. Returns vectors of keyword arguments, one more
+than the number of groups, with unmatched keywords in the last vector. This is deprecated.
+"""
 function split_kwargs(kwargs, kw_groups...)
     # called by launch macros with differently shaped arguments, so don't compile it for each
     @nospecialize
@@ -397,7 +399,12 @@ function split_kwargs(kwargs, kw_groups...)
     return kwarg_groups
 end
 
-# assign arguments to variables, handle splatting
+"""
+    assign_args!(code, args)
+
+Append assignments of the expressions `args`, which can be splatted, to variables to the block
+`code`. Returns the variables, and expressions to pass them to a call. This is deprecated.
+"""
 function assign_args!(code, _args)
     nargs = length(_args)
 

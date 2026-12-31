@@ -12,6 +12,12 @@ const NVVM =
 
 export PTXCompilerTarget
 
+"""
+PTXCompilerTarget(; cap::VersionNumber, ptx=v"6.0", kwargs...)
+
+A target for NVIDIA GPUs, with compute capability `cap`, using features up to version `ptx` of
+the PTX ISA. See the definition for the other options.
+"""
 Base.@kwdef struct PTXCompilerTarget <: AbstractCompilerTarget
     cap::VersionNumber
     ptx::VersionNumber = v"6.0" # for compatibility with older versions of CUDA.jl

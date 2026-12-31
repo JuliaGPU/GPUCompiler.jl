@@ -4,6 +4,14 @@
 
 export NativeCompilerTarget
 
+"""
+NativeCompilerTarget(; cpu::String, features::String, llvm_always_inline=false,
+                         jlruntime=false)
+
+A target for the host. This generates code for the current processor, unless `cpu` and
+`features` select another one. With `jlruntime`, code uses Julia's runtime library instead of
+the GPU one (see [`uses_julia_runtime`](@ref)).
+"""
 Base.@kwdef struct NativeCompilerTarget <: AbstractCompilerTarget
     cpu::String=LLVM.host_cpu_name()
     features::String=LLVM.host_cpu_features()
